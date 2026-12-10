@@ -1,5 +1,5 @@
 pkgname=uncentral-bin
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc="Setup-free decentralized P2P seeder for local open-weight AI models"
 arch=('x86_64' 'aarch64')

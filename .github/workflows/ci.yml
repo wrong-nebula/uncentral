@@ -49,10 +49,58 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Typecheck, test, and build static IPFS frontend
+      - uses: oven-sh/setup-bun@v2
+      - name: Typecheck, test (Vitest + Tear PBT + Tear model), and build static IPFS frontend
         working-directory: web
         run: |
           npm ci
           npm run check
           npm test
+          npm run test:tear
           npm run build
+
+  tear-models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/tear-models
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: oven-sh/setup-bun@v2
+      - name: Install Tear CLI from web devDependencies
+        working-directory: web
+        run: npm ci
+      - name: Format, clippy, and build Rust Tear models
+        run: |
+          cargo fmt --manifest-path tests/tear-models/Cargo.toml -- --check
+          cargo clippy --manifest-path tests/tear-models/Cargo.toml --all-targets -- -D warnings
+          cargo build --manifest-path tests/tear-models/Cargo.toml --locked
+      - name: Run all 15 Rust Tear models
+        run: |
+          set -e
+          BIN=./tests/tear-models/target/debug/uncentral-tear-models
+          TEAR=./web/node_modules/.bin/tear
+          for t in \
+            storage-concurrent \
+            agent-session \
+            agent-delta \
+            points-epochs \
+            points-archivist \
+            cache-writer \
+            adaptive-budget \
+            security-boundaries \
+            hf-mirror-http \
+            hf-mirror-concurrent \
+            p2p-nat-codec \
+            native-swarm-engine \
+            scanner-publish-exfil \
+            bencode-mcp-protocol \
+            discovery-leaderboard-integrity; do
+            "$TEAR" test --host "$BIN" --test "$t" --fixed --runs 50
+          done

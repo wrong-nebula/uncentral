@@ -14,7 +14,7 @@ pub const APP_SLUG: &str = "uncentral";
 /// Reverse-DNS bundle identifier.
 pub const BUNDLE_ID: &str = "org.uncentral.app";
 /// Monotonic build identifier used for anti-rollback update verification.
-pub const MONOTONIC_BUILD_ID: u64 = 3;
+pub const MONOTONIC_BUILD_ID: u64 = 4;
 
 /// Parsing error for fixed-length hexadecimal hashes.
 #[derive(Debug, Error, Clone, PartialEq)]
