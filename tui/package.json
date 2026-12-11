@@ -1,6 +1,6 @@
 {
   "name": "uncentral-tui",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "type": "module",
   "description": "Interactive terminal UI for Uncentral powered by tui-sdk.dev over UID-authenticated daemon IPC",

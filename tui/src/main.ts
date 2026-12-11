@@ -180,7 +180,7 @@ function createDemoTransport(): { transport: DaemonTransport; initialSnapshot: D
   return { transport, initialSnapshot: state };
 }
 
-const TUI_VERSION = "0.1.5";
+const TUI_VERSION = "0.1.6";
 
 async function main() {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
