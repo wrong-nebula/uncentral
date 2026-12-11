@@ -91,7 +91,7 @@ jobs:
           cargo fmt --manifest-path tests/tear-models/Cargo.toml -- --check
           cargo clippy --manifest-path tests/tear-models/Cargo.toml --all-targets -- -D warnings
           cargo build --manifest-path tests/tear-models/Cargo.toml --locked
-      - name: Run all 17 Rust Tear models
+      - name: Run all 18 Rust Tear models
         run: |
           set -e
           BIN=./tests/tear-models/target/debug/uncentral-tear-models
@@ -113,6 +113,7 @@ jobs:
             bencode-mcp-protocol \
             discovery-leaderboard-integrity \
             openface-interop \
-            daemon-control; do
+            daemon-control \
+            ipfs-security; do
             "$TEAR" test --host "$BIN" --test "$t" --fixed --runs 50
           done

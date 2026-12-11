@@ -17,6 +17,11 @@ use crate::cid::{CODEC_DAG_PB, CODEC_RAW, Cid};
 use crate::unixfs::{DEFAULT_LINKS_PER_BLOCK, PbLink, PbNode, UnixFsData};
 
 const INDEX_MAGIC: &[u8; 8] = b"UIPFS01\0";
+const MAX_INDEX_FILES: usize = 1_000_000;
+const MAX_INDEX_RELPATH_BYTES: usize = 4096;
+const MAX_INDEX_DAG_NODES: usize = 2_000_000;
+const MAX_INDEX_DAG_NODE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INDEX_LEAVES: usize = 50_000_000;
 
 /// Compact zero-copy mapping from a raw leaf block's SHA-256 digest to a byte range in a local file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,16 +188,42 @@ impl UnixFsIndex {
         let root_digest = read_32(&mut r)?;
         let root_cid = Cid::from_digest(root_codec, root_digest);
         let chunk_size = read_u32_le(&mut r)?;
+        if chunk_size == 0 || chunk_size > 4 * 1024 * 1024 {
+            return Err(IpfsError::InvalidDag(format!(
+                "invalid .uipfs chunk_size {chunk_size}"
+            )));
+        }
         let total_bytes = read_u64_le(&mut r)?;
 
         let file_count = read_u32_le(&mut r)? as usize;
-        let mut files = Vec::with_capacity(file_count);
+        if file_count > MAX_INDEX_FILES {
+            return Err(IpfsError::InvalidDag(format!(
+                ".uipfs file_count {file_count} exceeds safety cap"
+            )));
+        }
+        let mut files = Vec::with_capacity(file_count.min(1024));
         for _ in 0..file_count {
             let rel_len = read_u32_le(&mut r)? as usize;
+            if rel_len == 0 || rel_len > MAX_INDEX_RELPATH_BYTES {
+                return Err(IpfsError::InvalidDag(format!(
+                    ".uipfs relative_path length {rel_len} out of bounds"
+                )));
+            }
             let mut rel_buf = vec![0u8; rel_len];
             r.read_exact(&mut rel_buf)?;
             let relative_path = String::from_utf8(rel_buf)
                 .map_err(|e| IpfsError::InvalidDag(format!("invalid UTF-8 relpath: {e}")))?;
+            if relative_path.starts_with('/')
+                || relative_path.contains('\\')
+                || relative_path.contains('\0')
+                || relative_path
+                    .split('/')
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
+                return Err(IpfsError::InvalidDag(format!(
+                    "unsafe relative path in .uipfs index: '{relative_path}'"
+                )));
+            }
             let size_bytes = read_u64_le(&mut r)?;
             let codec = read_u64_le(&mut r)?;
             let digest = read_32(&mut r)?;
@@ -204,17 +235,33 @@ impl UnixFsIndex {
         }
 
         let dag_count = read_u32_le(&mut r)? as usize;
+        if dag_count > MAX_INDEX_DAG_NODES {
+            return Err(IpfsError::InvalidDag(format!(
+                ".uipfs dag_count {dag_count} exceeds safety cap"
+            )));
+        }
         let mut dag_nodes = BTreeMap::new();
         for _ in 0..dag_count {
             let digest = read_32(&mut r)?;
             let len = read_u32_le(&mut r)? as usize;
+            if len > MAX_INDEX_DAG_NODE_BYTES {
+                return Err(IpfsError::InvalidDag(format!(
+                    ".uipfs dag node length {len} exceeds safety cap"
+                )));
+            }
             let mut payload = vec![0u8; len];
             r.read_exact(&mut payload)?;
             dag_nodes.insert(digest, payload);
         }
 
-        let leaf_count = read_u64_le(&mut r)? as usize;
-        let mut leaves = Vec::with_capacity(leaf_count);
+        let leaf_count_u64 = read_u64_le(&mut r)?;
+        let leaf_count = usize::try_from(leaf_count_u64).unwrap_or(usize::MAX);
+        if leaf_count > MAX_INDEX_LEAVES {
+            return Err(IpfsError::InvalidDag(format!(
+                ".uipfs leaf_count {leaf_count_u64} exceeds safety cap"
+            )));
+        }
+        let mut leaves = Vec::with_capacity(leaf_count.min(4096));
         for _ in 0..leaf_count {
             let digest = read_32(&mut r)?;
             let file_idx = read_u32_le(&mut r)?;

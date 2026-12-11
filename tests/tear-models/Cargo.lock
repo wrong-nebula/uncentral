@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-ipfs"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "ciborium",
@@ -3217,7 +3217,6 @@ dependencies = [
  "uncentral-discovery",
  "uncentral-hasher",
  "uncentral-ipc",
- "uncentral-ipfs",
  "uncentral-libtorrent-sys",
  "uncentral-platform",
  "uncentral-torrent-api",
@@ -3258,6 +3257,7 @@ dependencies = [
  "uncentral-discovery",
  "uncentral-hasher",
  "uncentral-ipc",
+ "uncentral-ipfs",
  "uncentral-license",
  "uncentral-platform",
  "uncentral-points",

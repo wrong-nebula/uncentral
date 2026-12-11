@@ -1397,3 +1397,180 @@ impl Test for DaemonControlTest {
         Ok(())
     }
 }
+
+// ============================================================================
+// Model 18: ipfs-security
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum IpfsSecurityAction {
+    RejectUnsafeGatewaySsrf { url: String },
+    AcceptSafeGateway { url: String },
+    CarV1TamperRejected { flip_byte: usize },
+    CorruptIndexHeaderRejected { hostile_files: u32 },
+    StealthClientFailsClosed,
+    ZeroCopyMutatedFileDetected,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IpfsSecurityReply {
+    pub ok: bool,
+}
+
+pub struct IpfsSecurityHost;
+
+impl Host for IpfsSecurityHost {
+    type App = ();
+    type Action = IpfsSecurityAction;
+    type Reply = IpfsSecurityReply;
+    type Snap = ();
+
+    fn open(&self, _ctx: &HostCtx) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn act(
+        &self,
+        _app: &mut (),
+        action: IpfsSecurityAction,
+        _ctx: &HostCtx,
+    ) -> Result<IpfsSecurityReply, Failure> {
+        let ok = match action {
+            IpfsSecurityAction::RejectUnsafeGatewaySsrf { url } => {
+                uncentral_ipfs::sanitize_gateway_url(&url).is_none()
+            }
+            IpfsSecurityAction::AcceptSafeGateway { url } => {
+                uncentral_ipfs::sanitize_gateway_url(&url).is_some()
+            }
+            IpfsSecurityAction::CarV1TamperRejected { flip_byte } => {
+                let payload = b"verified-ipfs-model-tensor-block-payload-0123456789";
+                let cid = uncentral_ipfs::Cid::new_raw(payload);
+                let mut car = uncentral_ipfs::car::encode_car_v1_header(&[cid])
+                    .map_err(|e| Failure::assert("car-hdr", e.to_string()))?;
+                uncentral_ipfs::car::write_car_v1_block(&mut car, &cid, payload)
+                    .map_err(|e| Failure::assert("car-blk", e.to_string()))?;
+                // Valid stream decodes cleanly first
+                let valid_ok = uncentral_ipfs::car::decode_and_verify_car_v1(&car).is_ok();
+                // Flip one byte inside the payload tail and ensure decode rejects it
+                let tail_start = car.len().saturating_sub(payload.len());
+                let idx = tail_start + (flip_byte % payload.len());
+                car[idx] ^= 0x55;
+                let tamper_rejected = uncentral_ipfs::car::decode_and_verify_car_v1(&car).is_err();
+                valid_ok && tamper_rejected
+            }
+            IpfsSecurityAction::CorruptIndexHeaderRejected { hostile_files } => {
+                let tmp = tempfile::tempdir().map_err(|e| Failure::assert("tmp", e.to_string()))?;
+                let bad = tmp.path().join("hostile.uipfs");
+                let mut raw = Vec::new();
+                raw.extend_from_slice(b"UIPFS01\0");
+                raw.extend_from_slice(&uncentral_ipfs::CODEC_DAG_PB.to_le_bytes());
+                raw.extend_from_slice(&[0u8; 32]);
+                raw.extend_from_slice(&262_144u32.to_le_bytes());
+                raw.extend_from_slice(&4096u64.to_le_bytes());
+                raw.extend_from_slice(&hostile_files.to_le_bytes());
+                std::fs::write(&bad, &raw).map_err(|e| Failure::assert("write", e.to_string()))?;
+                uncentral_ipfs::UnixFsIndex::load_from_file(&bad).is_err()
+            }
+            IpfsSecurityAction::StealthClientFailsClosed => {
+                let mode = uncentral_core::NetworkMode::Stealth(uncentral_core::StealthConfig {
+                    socks5_proxy: None,
+                    vpn_interface: None,
+                    prefer_onion_relays: true,
+                });
+                uncentral_ipfs::gateway_client::build_ipfs_http_client(&mode).is_err()
+            }
+            IpfsSecurityAction::ZeroCopyMutatedFileDetected => {
+                let tmp = tempfile::tempdir().map_err(|e| Failure::assert("tmp", e.to_string()))?;
+                let path = tmp.path().join("weights.safetensors");
+                std::fs::write(&path, b"original-verified-weights-data-123456")
+                    .map_err(|e| Failure::assert("write", e.to_string()))?;
+                let paths = vec![(String::from("weights.safetensors"), path.clone())];
+                let idx = uncentral_ipfs::build_unixfs_index(&paths, 262_144)
+                    .map_err(|e| Failure::assert("index", e.to_string()))?;
+                let file_cid = idx.files[0].cid;
+                // Before mutation: zero-copy read succeeds
+                let clean = idx.read_block(&file_cid, &paths).ok().flatten().is_some();
+                // Mutate file on disk: zero-copy read MUST detect SHA-256 mismatch
+                std::fs::write(&path, b"TAMPERED-verified-weights-data-123456")
+                    .map_err(|e| Failure::assert("mutate", e.to_string()))?;
+                let mutated_rejected = matches!(
+                    idx.read_block(&file_cid, &paths),
+                    Err(uncentral_ipfs::IpfsError::DigestMismatch { .. })
+                );
+                clean && mutated_rejected
+            }
+        };
+        Ok(IpfsSecurityReply { ok })
+    }
+}
+
+pub struct IpfsSecurityTest;
+
+impl Test for IpfsSecurityTest {
+    type State = ();
+    type Action = IpfsSecurityAction;
+
+    fn info(&self) -> TestInfo {
+        TestInfo {
+            id: "ipfs-security".to_owned(),
+            description: Some(
+                "IPFS SSRF/cleartext gateway rejection, CARv1 tamper detection, .uipfs OOM-bomb protection, Stealth fail-closed, and zero-copy disk-tamper detection"
+                    .to_owned(),
+            ),
+            max_steps: Some(8),
+            bug: None,
+            services: None,
+            hosts: vec!["ipfs".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn hosts(&self) -> Hosts {
+        Hosts::new().host("ipfs", IpfsSecurityHost)
+    }
+
+    fn state(&self) {}
+
+    fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<IpfsSecurityAction>> {
+        vec![
+            Choice::exact(IpfsSecurityAction::RejectUnsafeGatewaySsrf {
+                url: String::from("http://169.254.169.254/latest/meta-data"),
+            }),
+            Choice::exact(IpfsSecurityAction::RejectUnsafeGatewaySsrf {
+                url: String::from("http://10.0.0.1:8080"),
+            }),
+            Choice::exact(IpfsSecurityAction::RejectUnsafeGatewaySsrf {
+                url: String::from("https://user:pass@dweb.link"),
+            }),
+            Choice::exact(IpfsSecurityAction::RejectUnsafeGatewaySsrf {
+                url: String::from("https://metadata.google.internal"),
+            }),
+            Choice::exact(IpfsSecurityAction::AcceptSafeGateway {
+                url: String::from("https://trustless-gateway.link"),
+            }),
+            Choice::exact(IpfsSecurityAction::AcceptSafeGateway {
+                url: String::from("http://127.0.0.1:8089"),
+            }),
+            Choice::exact(IpfsSecurityAction::CarV1TamperRejected { flip_byte: 7 }),
+            Choice::exact(IpfsSecurityAction::CorruptIndexHeaderRejected {
+                hostile_files: u32::MAX,
+            }),
+            Choice::exact(IpfsSecurityAction::StealthClientFailsClosed),
+            Choice::exact(IpfsSecurityAction::ZeroCopyMutatedFileDetected),
+        ]
+    }
+
+    fn act(&self, w: &mut World<'_, ()>, action: IpfsSecurityAction) -> Result<(), Failure> {
+        w.send("ipfs", action);
+        Ok(())
+    }
+
+    fn reply(&self, _w: &mut World<'_, ()>, _sent: &Sent, reply: Value) -> Result<(), Failure> {
+        let rep: IpfsSecurityReply = serde_json::from_value(reply)
+            .map_err(|e| Failure::assert("decode-ipfs-reply", e.to_string()))?;
+        expect_eq!("ipfs-security-invariant-holds", rep.ok, true);
+        Ok(())
+    }
+}

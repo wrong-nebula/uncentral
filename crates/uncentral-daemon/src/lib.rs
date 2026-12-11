@@ -744,27 +744,21 @@ pub async fn run_control_plane(
         let _ = store.save_config(&config);
     }
 
-    // Merge CLI IPFS overrides with persisted AppConfig::ipfs
-    let mut ipfs_cfg_changed = false;
-    if options.enable_ipfs && !config.ipfs.enabled {
+    // Apply CLI IPFS overrides strictly for this daemon session (keep persisted `saved_ipfs`
+    // untouched on disk when `save_config_preserving_ipfs` writes unrelated runtime toggles).
+    let saved_ipfs = config.ipfs.clone();
+    if options.enable_ipfs {
         config.ipfs.enabled = true;
-        ipfs_cfg_changed = true;
     }
     if let Some(p) = options.ipfs_p2p_port {
         config.ipfs.p2p_port = p;
-        ipfs_cfg_changed = true;
     }
     if let Some(ref bind) = options.ipfs_gateway_bind {
         config.ipfs.gateway_bind = Some(bind.clone());
         config.ipfs.enabled = true;
-        ipfs_cfg_changed = true;
     }
     if let Some(prof) = options.ipfs_chunk_profile {
         config.ipfs.chunk_profile = prof;
-        ipfs_cfg_changed = true;
-    }
-    if ipfs_cfg_changed {
-        let _ = store.save_config(&config);
     }
 
     let mut effective_options = options.clone();
@@ -777,25 +771,35 @@ pub async fn run_control_plane(
     let ipfs_gateway_state = IpfsGatewayState::new();
     let mut ipfs_gateway_endpoint: Option<String> = None;
     let mut ipfs_gateway_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut ipfs_gateway_is_loopback = true;
     if config.ipfs.enabled {
         let bind_addr = config
             .ipfs
             .gateway_bind
             .clone()
             .unwrap_or_else(|| String::from("127.0.0.1:8089"));
-        match IpfsGatewayServer::bind(&bind_addr, Arc::clone(&ipfs_gateway_state)).await {
-            Ok(srv) => {
-                let ep = format!("http://{}", srv.local_addr());
-                info!(ipfs_gateway = %ep, "embedded zero-copy IPFS Trustless Gateway started");
-                ipfs_gateway_endpoint = Some(ep);
-                ipfs_gateway_task = Some(tokio::spawn(async move {
-                    if let Err(err) = srv.serve().await {
-                        warn!(error = %err, "embedded IPFS Trustless Gateway exited");
-                    }
-                }));
-            }
-            Err(err) => {
-                warn!(bind = %bind_addr, error = %err, "could not bind embedded IPFS Trustless Gateway");
+        let loopback = is_loopback_bind_addr(&bind_addr);
+        if config.network_mode.is_stealth() && !loopback {
+            warn!(
+                bind = %bind_addr,
+                "Stealth mode active: refusing to bind non-loopback embedded IPFS Trustless Gateway"
+            );
+        } else {
+            match IpfsGatewayServer::bind(&bind_addr, Arc::clone(&ipfs_gateway_state)).await {
+                Ok(srv) => {
+                    ipfs_gateway_is_loopback = srv.local_addr().ip().is_loopback();
+                    let ep = format!("http://{}", srv.local_addr());
+                    info!(ipfs_gateway = %ep, "embedded zero-copy IPFS Trustless Gateway started");
+                    ipfs_gateway_endpoint = Some(ep);
+                    ipfs_gateway_task = Some(tokio::spawn(async move {
+                        if let Err(err) = srv.serve().await {
+                            warn!(error = %err, "embedded IPFS Trustless Gateway exited");
+                        }
+                    }));
+                }
+                Err(err) => {
+                    warn!(bind = %bind_addr, error = %err, "could not bind embedded IPFS Trustless Gateway");
+                }
             }
         }
     }
@@ -1260,7 +1264,7 @@ pub async fn run_control_plane(
                                     }
                             }
                         }
-                        let _ = store.save_config(&config);
+                        let _ = save_config_preserving_ipfs(&store, &config, &saved_ipfs);
                         record_manual_override(
                             &store,
                             if config.master_seeding_enabled {
@@ -1297,7 +1301,7 @@ pub async fn run_control_plane(
                                     }
                             }
                         }
-                        let _ = store.save_config(&config);
+                        let _ = save_config_preserving_ipfs(&store, &config, &saved_ipfs);
                         record_manual_override(
                             &store,
                             if enabled {
@@ -1315,7 +1319,7 @@ pub async fn run_control_plane(
                     ControlAction::SetStrength(new_strength) => {
                         let prev = config.strength;
                         config.strength = new_strength;
-                        let _ = store.save_config(&config);
+                        let _ = save_config_preserving_ipfs(&store, &config, &saved_ipfs);
                         let dir = match (prev, new_strength) {
                             (SeedingStrength::Helpful, _)
                             | (SeedingStrength::Balanced, SeedingStrength::Gentle) => {
@@ -1508,9 +1512,20 @@ pub async fn run_control_plane(
                             entering_stealth,
                             None,
                             &mut config,
+                            &saved_ipfs,
                             &store,
                             &mut lan_beacon,
                         );
+                        if entering_stealth {
+                            ipfs_gateway_state.apply_budget(true, 0);
+                            if !ipfs_gateway_is_loopback {
+                                if let Some(handle) = ipfs_gateway_task.take() {
+                                    handle.abort();
+                                }
+                                ipfs_gateway_endpoint = None;
+                                warn!("Stealth mode activated: shut down non-loopback embedded IPFS Trustless Gateway");
+                            }
+                        }
                         sync_network_mode_to_seeder(&config.network_mode, &mut seeder).await;
                         reply_msg = Ok(if entering_stealth {
                             String::from("Stealth mode enabled (Tor/SOCKS5 only)")
@@ -1526,9 +1541,20 @@ pub async fn run_control_plane(
                             enabled,
                             socks5_proxy,
                             &mut config,
+                            &saved_ipfs,
                             &store,
                             &mut lan_beacon,
                         );
+                        if enabled {
+                            ipfs_gateway_state.apply_budget(true, 0);
+                            if !ipfs_gateway_is_loopback {
+                                if let Some(handle) = ipfs_gateway_task.take() {
+                                    handle.abort();
+                                }
+                                ipfs_gateway_endpoint = None;
+                                warn!("Stealth mode activated: shut down non-loopback embedded IPFS Trustless Gateway");
+                            }
+                        }
                         sync_network_mode_to_seeder(&config.network_mode, &mut seeder).await;
                         reply_msg = Ok(if enabled {
                             String::from("Stealth mode enabled (Tor/SOCKS5 only)")
@@ -1541,7 +1567,7 @@ pub async fn run_control_plane(
                         if let Ok(exe) = std::env::current_exe() {
                             let _ = set_launch_at_login(config.launch_at_login, &exe);
                         }
-                        let _ = store.save_config(&config);
+                        let _ = save_config_preserving_ipfs(&store, &config, &saved_ipfs);
                         reply_msg = Ok(format!(
                             "Launch at login {}",
                             if config.launch_at_login {
@@ -1593,6 +1619,7 @@ pub async fn run_control_plane(
                         let _ = std::fs::remove_dir_all(&paths.staging_dir);
                         let _ = std::fs::remove_dir_all(ipfs_indices_dir(&paths.cache_dir));
                         ipfs_gateway_state.clear_all();
+                        ipfs_gateway_state.apply_budget(true, 0);
                         let _ = std::fs::remove_file(paths.cache_dir.join("daemon.log"));
                         let _ = store.wipe_transient_state();
                         let should_rotate =
@@ -1601,7 +1628,7 @@ pub async fn run_control_plane(
                             identity = LocalIdentity::generate();
                             let _ = store.save_identity(&identity);
                         }
-                        let _ = store.save_config(&config);
+                        let _ = save_config_preserving_ipfs(&store, &config, &saved_ipfs);
                         reply_msg = Ok(if should_rotate {
                             format!(
                                 "Panic stop complete; seeder killed, transient state wiped, identity rotated to {}",
@@ -2281,10 +2308,30 @@ fn spawn_single_model_index(
     });
 }
 
+fn is_loopback_bind_addr(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("localhost:") || lower.starts_with("127.") || lower.starts_with("[::1]:")
+}
+
+fn save_config_preserving_ipfs(
+    store: &EncryptedStore,
+    config: &AppConfig,
+    saved_ipfs: &uncentral_core::IpfsConfig,
+) -> Result<(), uncentral_storage::StorageError> {
+    let mut to_save = config.clone();
+    to_save.ipfs = saved_ipfs.clone();
+    store.save_config(&to_save)
+}
+
 fn persist_stealth_mode(
     entering_stealth: bool,
     socks5_proxy: Option<String>,
     config: &mut AppConfig,
+    saved_ipfs: &uncentral_core::IpfsConfig,
     store: &EncryptedStore,
     lan_beacon: &mut Option<LanCatalogBeacon>,
 ) {
@@ -2300,7 +2347,7 @@ fn persist_stealth_mode(
     } else {
         NetworkMode::Everyday
     };
-    let _ = store.save_config(config);
+    let _ = save_config_preserving_ipfs(store, config, saved_ipfs);
     if entering_stealth && let Some(beacon) = lan_beacon.take() {
         beacon.shutdown();
     }

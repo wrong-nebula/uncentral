@@ -74,9 +74,10 @@ async fn main() -> Result<()> {
                 "IPFS P2P requested, but uncentral-seeder was built without `--features ipfs-p2p` (HTTP Trustless Gateway remains active in daemon)"
             );
         }
-        Some(Arc::new(
-            EmbeddedIpfsNode::start(args.ipfs_port, args.stealth).await?,
-        ))
+        Some(Arc::new(EmbeddedIpfsNode::start(
+            args.ipfs_port,
+            args.stealth,
+        )?))
     } else {
         None
     };

@@ -32,6 +32,7 @@ fn main() {
         Box::new(deep_audit_model::DiscoveryLeaderboardTest),
         Box::new(deep_audit_model::OpenFaceInteropTest),
         Box::new(deep_audit_model::DaemonControlTest),
+        Box::new(deep_audit_model::IpfsSecurityTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("uncentral-tear-models host error: {err}");

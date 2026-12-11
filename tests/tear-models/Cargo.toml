@@ -29,5 +29,6 @@ uncentral-agent = { path = "../../crates/uncentral-agent" }
 uncentral-updater = { path = "../../crates/uncentral-updater" }
 uncentral-torrent-api = { path = "../../crates/uncentral-torrent-api" }
 uncentral-ipc = { path = "../../crates/uncentral-ipc" }
+uncentral-ipfs = { path = "../../crates/uncentral-ipfs" }
 uncentral-daemon = { path = "../../crates/uncentral-daemon" }
 uncentral-seeder = { path = "../../apps/uncentral-seeder" }

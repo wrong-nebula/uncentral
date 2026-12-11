@@ -2,6 +2,7 @@
 //! pre-download 5-layer dataset anti-malware guard, and Stealth `socks5h://` routing.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use uncentral_core::NetworkMode;
 use uncentral_scanner::dataset_guard::{
     validate_dataset_file_on_disk, validate_torrent_file_list_for_dataset,
 };
+use url::Url;
 
 use crate::IpfsError;
 use crate::cid::{CODEC_DAG_PB, CODEC_RAW, Cid};
@@ -19,6 +21,85 @@ use crate::unixfs::{PbNode, UnixFsData, UnixFsType};
 
 const MAX_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DAG_DEPTH: usize = 32;
+const MAX_DAG_CACHE_ENTRIES: usize = 2048;
+const MAX_DAG_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Validates an IPFS Trustless Gateway or PSA base URL against SSRF and cleartext leakage:
+/// - Rejects embedded credentials (`user:pass@`), query strings, and fragments.
+/// - Allows `http://` ONLY for explicit loopback (`127.0.0.1`, `[::1]`, `localhost`) so the local
+///   embedded Trustless Gateway works while blocking remote cleartext and private-LAN / IMDS SSRF.
+/// - Requires `https://` and a public (non-private, non-link-local, non-unspecified) host for all
+///   remote endpoints.
+pub fn sanitize_gateway_url(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let host = parsed.host()?;
+    let is_loopback = match host {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+
+    match parsed.scheme() {
+        "http" => {
+            if !is_loopback {
+                return None;
+            }
+        }
+        "https" => {
+            if !is_loopback && is_forbidden_remote_host(&host) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+fn is_forbidden_remote_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost"
+                || lower
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|tld| matches!(tld, "localhost" | "local" | "internal"))
+        }
+        url::Host::Ipv4(v4) => is_non_public_ip(IpAddr::V4(*v4)),
+        url::Host::Ipv6(v6) => is_non_public_ip(IpAddr::V6(*v6)),
+    }
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
 
 /// Downloaded and SHA-256-verified file written into a staging directory.
 #[derive(Debug, Clone)]
@@ -29,23 +110,30 @@ pub struct DownloadedIpfsFile {
     pub sha256_hex: String,
 }
 
-/// Builds a `reqwest::Client` that strictly enforces Stealth `socks5h://` routing when active.
+/// Builds a `reqwest::Client` that strictly enforces Stealth `socks5h://` routing (disabling
+/// ambient system proxy env vars, stripping `Referer`, and using a neutral `User-Agent`) when active.
 pub fn build_ipfs_http_client(mode: &NetworkMode) -> Result<reqwest::Client, IpfsError> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(15))
-        .user_agent("Uncentral-IPFS/0.1");
+        .referer(false)
+        .user_agent(if mode.is_stealth() {
+            "Mozilla/5.0"
+        } else {
+            "Uncentral-IPFS/0.1"
+        });
     if let Some(socks5h) = mode
         .stealth_socks5h_proxy()
         .map_err(|e| IpfsError::StealthBlocked(e.to_owned()))?
     {
-        builder = builder.proxy(reqwest::Proxy::all(&socks5h)?);
+        builder = builder.no_proxy().proxy(reqwest::Proxy::all(&socks5h)?);
     }
     Ok(builder.build()?)
 }
 
 /// Fetches a single raw block (`GET <gateway>/ipfs/<cid>?format=raw`) with failover across
-/// `gateways` and strict local SHA-256 verification against `cid`.
+/// sanitized `gateways`, streaming size enforcement (`<= 8 MiB`), and strict local SHA-256
+/// verification against `cid`.
 pub async fn fetch_verified_block(
     client: &reqwest::Client,
     gateways: &[String],
@@ -57,13 +145,14 @@ pub async fn fetch_verified_block(
         )));
     }
     let cid_str = cid.to_string_v1();
-    let mut last_err = String::from("no gateways tried");
+    let mut last_err = String::from("no valid gateways tried");
 
     for gw in gateways {
-        let base = gw.trim().trim_end_matches('/');
-        if base.is_empty() {
+        let Some(base) = sanitize_gateway_url(gw) else {
+            warn!(gateway = %gw, "rejecting unsafe or non-HTTPS IPFS gateway URL");
+            last_err = format!("rejected unsafe gateway URL '{gw}'");
             continue;
-        }
+        };
         let url = format!("{base}/ipfs/{cid_str}?format=raw");
         match client
             .get(&url)
@@ -71,23 +160,46 @@ pub async fn fetch_verified_block(
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) => {
-                    if bytes.len() > MAX_BLOCK_BYTES {
-                        last_err = format!("block from {base} exceeded {MAX_BLOCK_BYTES} bytes");
-                        continue;
-                    }
-                    if !cid.verify_bytes(&bytes) {
-                        warn!(gateway = %base, cid = %cid_str, "IPFS gateway returned tampered block; rejecting");
-                        last_err = format!("SHA-256 CID mismatch from {base}");
-                        continue;
-                    }
-                    return Ok(bytes.to_vec());
+            Ok(mut resp) if resp.status().is_success() => {
+                if let Some(cl) = resp.content_length()
+                    && cl > MAX_BLOCK_BYTES as u64
+                {
+                    last_err =
+                        format!("block from {base} advertised {cl} > {MAX_BLOCK_BYTES} bytes");
+                    continue;
                 }
-                Err(e) => {
-                    last_err = format!("{base}: body read error: {e}");
+                let mut bytes = Vec::new();
+                let mut read_failed = false;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len().saturating_add(chunk.len()) > MAX_BLOCK_BYTES {
+                                last_err = format!(
+                                    "block stream from {base} exceeded {MAX_BLOCK_BYTES} bytes"
+                                );
+                                read_failed = true;
+                                break;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            last_err = format!("{base}: body read error: {e}");
+                            read_failed = true;
+                            break;
+                        }
+                    }
                 }
-            },
+                if read_failed {
+                    continue;
+                }
+                if !cid.verify_bytes(&bytes) {
+                    warn!(gateway = %base, cid = %cid_str, "IPFS gateway returned tampered block; rejecting");
+                    last_err = format!("SHA-256 CID mismatch from {base}");
+                    continue;
+                }
+                return Ok(bytes);
+            }
             Ok(resp) => {
                 last_err = format!("{base}: HTTP {}", resp.status());
             }
@@ -215,7 +327,12 @@ fn collect_directory_plan<'a>(
             b.clone()
         } else {
             let b = fetch_verified_block(client, gateways, cid).await?;
-            dag_cache.insert(*cid, b.clone());
+            let current_cache_bytes: usize = dag_cache.values().map(Vec::len).sum();
+            if dag_cache.len() < MAX_DAG_CACHE_ENTRIES
+                && current_cache_bytes.saturating_add(b.len()) <= MAX_DAG_CACHE_BYTES
+            {
+                dag_cache.insert(*cid, b.clone());
+            }
             b
         };
 

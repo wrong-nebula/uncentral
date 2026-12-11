@@ -26,7 +26,9 @@ use uncentral_core::{DetectedModel, IpfsChunkProfile};
 use uncentral_storage::{CachedIpfsDagRecord, EncryptedStore};
 
 pub use cid::{CODEC_DAG_PB, CODEC_RAW, Cid};
-pub use gateway_client::{DownloadedIpfsFile, download_cid_to_staging, fetch_verified_block};
+pub use gateway_client::{
+    DownloadedIpfsFile, download_cid_to_staging, fetch_verified_block, sanitize_gateway_url,
+};
 pub use gateway_server::{HostedIpfsModel, IpfsGatewayServer, IpfsGatewayState};
 pub use index::{
     IndexedFileEntry, LeafLocation, UnixFsIndex, build_unixfs_index,
@@ -207,5 +209,78 @@ mod tests {
         assert!(matches!(err, IpfsError::DatasetRejected(_)));
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_and_psa_reject_ssrf_cleartext_and_malformed_index_bombs() {
+        use uncentral_core::{NetworkMode, StealthConfig};
+
+        // 1. Gateway URL sanitization blocks IMDS, RFC1918, cleartext remote, userinfo, .local
+        assert!(sanitize_gateway_url("http://169.254.169.254").is_none());
+        assert!(sanitize_gateway_url("http://10.0.0.1:8080").is_none());
+        assert!(sanitize_gateway_url("http://evil.example").is_none());
+        assert!(sanitize_gateway_url("https://192.168.1.10").is_none());
+        assert!(sanitize_gateway_url("https://user:pass@dweb.link").is_none());
+        assert!(sanitize_gateway_url("https://metadata.google.internal").is_none());
+        assert!(sanitize_gateway_url("https://dweb.link/?q=1").is_none());
+        assert_eq!(
+            sanitize_gateway_url("https://trustless-gateway.link/").as_deref(),
+            Some("https://trustless-gateway.link")
+        );
+        assert_eq!(
+            sanitize_gateway_url("http://127.0.0.1:8089/").as_deref(),
+            Some("http://127.0.0.1:8089")
+        );
+
+        // 2. PSA refuses cleartext remote endpoints & path-traversal request_id
+        let pin_req = psa::PsaPinRequest {
+            cid: Cid::new_raw(b"ok").to_string_v1(),
+            name: None,
+            origins: Vec::new(),
+        };
+        assert!(
+            psa::psa_pin_cid(
+                "http://api.pinata.cloud/psa",
+                "secret-token",
+                &pin_req,
+                &NetworkMode::Everyday
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            psa::psa_delete_pin(
+                "https://api.pinata.cloud/psa",
+                "secret-token",
+                "../admin",
+                &NetworkMode::Everyday
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Stealth without SOCKS5h proxy fails closed on HTTP client construction
+        let stealth_no_proxy = NetworkMode::Stealth(StealthConfig {
+            socks5_proxy: None,
+            vpn_interface: None,
+            prefer_onion_relays: true,
+        });
+        assert!(gateway_client::build_ipfs_http_client(&stealth_no_proxy).is_err());
+
+        // 4. Corrupt .uipfs header with huge file_count fails cleanly without OOM
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_idx = tmp.path().join("bomb.uipfs");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"UIPFS01\0");
+        raw.extend_from_slice(&CODEC_DAG_PB.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 32]);
+        raw.extend_from_slice(&262_144u32.to_le_bytes());
+        raw.extend_from_slice(&1024u64.to_le_bytes());
+        raw.extend_from_slice(&u32::MAX.to_le_bytes()); // hostile file_count
+        std::fs::write(&bad_idx, &raw).unwrap();
+        assert!(matches!(
+            UnixFsIndex::load_from_file(&bad_idx),
+            Err(IpfsError::InvalidDag(_))
+        ));
     }
 }

@@ -35,11 +35,8 @@ mod imp {
     pub struct EmbeddedIpfsNode;
 
     impl EmbeddedIpfsNode {
-        pub fn start(
-            _port: u16,
-            _stealth: bool,
-        ) -> impl std::future::Future<Output = Result<Self>> {
-            std::future::ready(Ok(Self))
+        pub fn start(_port: u16, _stealth: bool) -> Result<Self> {
+            Ok(Self)
         }
 
         pub fn set_network_mode(&self, _mode: &NetworkMode) {}
@@ -92,6 +89,8 @@ mod imp {
     use super::{IpfsP2pMetrics, NetworkMode, Result};
 
     const MAX_BITSWAP_FRAME: usize = 8 * 1024 * 1024;
+    const MAX_WANTS_PER_REQUEST: usize = 64;
+    const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
     const AMINO_BOOTSTRAPPERS: &[(&str, &str)] = &[
         (
             "QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
@@ -519,6 +518,7 @@ mod imp {
 
     enum NodeCmd {
         ProvideCid(Cid),
+        Shutdown,
         #[allow(dead_code)]
         DialPeer(PeerId, Multiaddr),
         #[allow(dead_code)]
@@ -551,8 +551,7 @@ mod imp {
 
     impl EmbeddedIpfsNode {
         /// Starts the embedded pure-Rust IPFS P2P swarm unless `stealth` is active (fail-closed).
-        #[allow(clippy::unused_async)]
-        pub async fn start(port: u16, stealth: bool) -> Result<Self> {
+        pub fn start(port: u16, stealth: bool) -> Result<Self> {
             let state = Arc::new(SharedIpfsState {
                 models: RwLock::new(HashMap::new()),
                 listen_addrs: RwLock::new(Vec::new()),
@@ -662,6 +661,22 @@ mod imp {
                                         debug!(cid = %cid, error = ?err, "DHT start_providing queued");
                                     }
                                 }
+                                NodeCmd::Shutdown => {
+                                    info!("Stealth mode activated: shutting down embedded IPFS libp2p swarm and closing all clearnet listeners");
+                                    bg_state.active.store(false, Ordering::Relaxed);
+                                    bg_state.connected_peers.store(0, Ordering::Relaxed);
+                                    bg_state
+                                        .listen_addrs
+                                        .write()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clear();
+                                    for (_, (_, tx)) in pending_fetches.drain() {
+                                        let _ = tx.send(Err(String::from(
+                                            "IPFS node shut down for Stealth mode",
+                                        )));
+                                    }
+                                    break;
+                                }
                                 NodeCmd::DialPeer(peer, addr) => {
                                     swarm.behaviour_mut().kad.add_address(&peer, addr.clone());
                                     let _ = swarm.dial(addr);
@@ -699,11 +714,18 @@ mod imp {
                                     bg_state.connected_peers.fetch_add(1, Ordering::Relaxed);
                                 }
                                 SwarmEvent::ConnectionClosed { .. } => {
-                                    let _ = bg_state.connected_peers.fetch_update(
-                                        Ordering::Relaxed,
-                                        Ordering::Relaxed,
-                                        |cur| Some(cur.saturating_sub(1)),
-                                    );
+                                    let mut cur = bg_state.connected_peers.load(Ordering::Relaxed);
+                                    while cur > 0 {
+                                        match bg_state.connected_peers.compare_exchange_weak(
+                                            cur,
+                                            cur - 1,
+                                            Ordering::Relaxed,
+                                            Ordering::Relaxed,
+                                        ) {
+                                            Ok(_) => break,
+                                            Err(actual) => cur = actual,
+                                        }
+                                    }
                                 }
                                 SwarmEvent::Behaviour(UncentralIpfsBehaviourEvent::Identify(
                                     identify::Event::Received { peer_id, info, .. }
@@ -785,6 +807,16 @@ mod imp {
             self.state.stealth.store(stealth, Ordering::Relaxed);
             if stealth {
                 self.state.paused.store(true, Ordering::Relaxed);
+                self.state.active.store(false, Ordering::Relaxed);
+                self.state.connected_peers.store(0, Ordering::Relaxed);
+                self.state
+                    .listen_addrs
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                if let Some(ref tx) = self.cmd_tx {
+                    let _ = tx.send(NodeCmd::Shutdown);
+                }
             }
         }
 
@@ -905,7 +937,7 @@ mod imp {
         let mut resp = BitswapMessage::default();
         let mut bytes_sent = 0u64;
 
-        for want in &req.wants {
+        for want in req.wants.iter().take(MAX_WANTS_PER_REQUEST) {
             if want.cancel {
                 continue;
             }
@@ -931,6 +963,10 @@ mod imp {
                 continue;
             }
 
+            if bytes_sent as usize >= MAX_RESPONSE_BYTES {
+                break;
+            }
+
             let mut found = None;
             for model in candidates {
                 let block = tokio::task::spawn_blocking(move || {
@@ -947,6 +983,11 @@ mod imp {
             }
 
             if let Some(data) = found {
+                if bytes_sent.saturating_add(data.len() as u64) > MAX_RESPONSE_BYTES as u64
+                    && !resp.blocks.is_empty()
+                {
+                    break;
+                }
                 bytes_sent = bytes_sent.saturating_add(data.len() as u64);
                 resp.blocks.push((cid, data));
             } else if want.send_dont_have {
@@ -985,7 +1026,7 @@ mod imp {
             let idx_path = tmp.path().join("model.uipfs");
             index.save_to_file(&idx_path).unwrap();
 
-            let provider = EmbeddedIpfsNode::start(0, false).await.unwrap();
+            let provider = EmbeddedIpfsNode::start(0, false).unwrap();
             provider
                 .add_seed(
                     String::from("test:model"),
@@ -1008,18 +1049,35 @@ mod imp {
                 .parse()
                 .unwrap();
 
-            let client = EmbeddedIpfsNode::start(0, false).await.unwrap();
+            let client = EmbeddedIpfsNode::start(0, false).unwrap();
             let fetched = client
-                .fetch_block_from_peer(prov_peer, tcp_addr, file_cid)
+                .fetch_block_from_peer(prov_peer, tcp_addr.clone(), file_cid)
                 .await
                 .expect("bitswap peer block fetch should succeed");
             assert_eq!(fetched, payload);
             assert!(provider.metrics().uploaded_bytes >= payload.len() as u64);
 
             // Stealth mode fails closed with zero active P2P listeners
-            let stealth = EmbeddedIpfsNode::start(0, true).await.unwrap();
+            let stealth = EmbeddedIpfsNode::start(0, true).unwrap();
             assert!(!stealth.metrics().active);
-            assert!(stealth.metrics().listen_addrs.is_empty());
+            assert_eq!(stealth.metrics().listen_addrs.len(), 0);
+
+            // Live transition from Everyday -> Stealth shuts down active listeners & blocks fetches
+            provider.set_network_mode(&NetworkMode::Stealth(
+                uncentral_core::StealthConfig::default(),
+            ));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let after_stealth = provider.metrics();
+            assert!(!after_stealth.active);
+            assert_eq!(after_stealth.listen_addrs.len(), 0);
+            assert_eq!(after_stealth.connected_peers, 0);
+            assert!(
+                client
+                    .fetch_block_from_peer(prov_peer, tcp_addr, file_cid)
+                    .await
+                    .is_err(),
+                "peer must not serve blocks after live Stealth shutdown"
+            );
         }
     }
 }

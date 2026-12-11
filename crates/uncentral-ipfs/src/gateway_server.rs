@@ -13,7 +13,13 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
+
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADERS: usize = 64;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 use crate::IpfsError;
 use crate::car::{encode_car_v1_header, write_car_v1_block};
@@ -157,11 +163,24 @@ impl IpfsGatewayServer {
 
     /// Serves incoming Trustless Gateway requests until the task is cancelled.
     pub async fn serve(self) -> Result<(), IpfsError> {
+        let is_loopback = self.local_addr.ip().is_loopback();
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
         loop {
-            let (stream, peer) = self.listener.accept().await?;
+            let (mut stream, peer) = self.listener.accept().await?;
+            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                let _ = write_simple_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "text/plain",
+                    b"IPFS gateway connection limit reached\n",
+                )
+                .await;
+                continue;
+            };
             let state = Arc::clone(&self.state);
             tokio::spawn(async move {
-                if let Err(err) = handle_connection(stream, state).await {
+                let _permit = permit;
+                if let Err(err) = handle_connection(stream, state, is_loopback).await {
                     debug!(%peer, error = %err, "IPFS gateway connection closed");
                 }
             });
@@ -169,41 +188,72 @@ impl IpfsGatewayServer {
     }
 }
 
+async fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> Result<Option<String>, IpfsError> {
+    let mut buf = Vec::with_capacity(256);
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(IpfsError::Gateway(String::from(
+            "HTTP header line exceeded maximum length",
+        )));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 async fn handle_connection(
     stream: TcpStream,
     state: Arc<IpfsGatewayState>,
+    is_loopback: bool,
 ) -> Result<(), IpfsError> {
     let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut req_line))
-        .await
-        .map_err(|_| IpfsError::Gateway(String::from("request read timeout")))??;
-    if n == 0 {
+    let parsed_head = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+        let Some(req_line) = read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES).await? else {
+            return Ok(None);
+        };
+        let mut accept_header = String::new();
+        let mut range_header = None::<String>;
+        for header_idx in 0..=MAX_HTTP_HEADERS {
+            let Some(line) = read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES).await? else {
+                break;
+            };
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if header_idx == MAX_HTTP_HEADERS {
+                return Err(IpfsError::Gateway(String::from(
+                    "HTTP request exceeded maximum header count",
+                )));
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if key == "accept" {
+                    accept_header = val.to_ascii_lowercase();
+                } else if key == "range" {
+                    range_header = Some(val.to_owned());
+                }
+            }
+        }
+        Ok(Some((req_line, accept_header, range_header)))
+    })
+    .await
+    .map_err(|_| IpfsError::Gateway(String::from("request header read timeout")))??;
+
+    let Some((req_line, accept_header, range_header)) = parsed_head else {
         return Ok(());
-    }
+    };
 
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
-
-    let mut accept_header = String::new();
-    let mut range_header = None::<String>;
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "accept" {
-                accept_header = val.to_ascii_lowercase();
-            } else if key == "range" {
-                range_header = Some(val.to_owned());
-            }
-        }
-    }
 
     let mut stream = reader.into_inner();
     if method != "GET" && method != "HEAD" {
@@ -221,14 +271,24 @@ async fn handle_connection(
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == "/health" || path == "/" {
         let hosted = state.hosted_cids();
-        let body = serde_json::to_vec(&serde_json::json!({
-            "ok": true,
-            "server": "uncentral-ipfs-gateway",
-            "hosted_count": hosted.len(),
-            "uploaded_bytes": state.uploaded_bytes(),
-            "cids": hosted.into_iter().map(|(id, cid)| serde_json::json!({"model_id": id, "cid": cid})).collect::<Vec<_>>(),
-        }))
-        .unwrap_or_default();
+        let body = if is_loopback {
+            serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "server": "uncentral-ipfs-gateway",
+                "hosted_count": hosted.len(),
+                "uploaded_bytes": state.uploaded_bytes(),
+                "cids": hosted.into_iter().map(|(id, cid)| serde_json::json!({"model_id": id, "cid": cid})).collect::<Vec<_>>(),
+            }))
+            .unwrap_or_default()
+        } else {
+            // Do not enumerate hosted model IDs or CIDs to arbitrary remote scanners on non-loopback binds.
+            serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "server": "uncentral-ipfs-gateway",
+                "hosted_count": hosted.len(),
+            }))
+            .unwrap_or_default()
+        };
         write_simple_response(&mut stream, "200 OK", "application/json", &body).await?;
         return Ok(());
     }
