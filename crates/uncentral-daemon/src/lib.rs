@@ -25,14 +25,16 @@ use uncentral_agent::planner::{
     ModelEnsureSpec, ProfileParam, download_magnet_to_hf_cache, ensure_model_for_mirror,
 };
 use uncentral_core::{
-    AppConfig, DetectedModel, ModelEcosystem, NetworkMode, SeedingStrength, StealthConfig,
-    VerificationStatus, format_bytes_human,
+    AppConfig, DetectedModel, IpfsChunkProfile, ModelEcosystem, NetworkMode, SeedingStrength,
+    StealthConfig, VerificationStatus, format_bytes_human,
 };
 use uncentral_crypto::{LocalIdentity, generate_session_token};
 use uncentral_discovery::openface::{
     OpenFaceListing, fetch_openface_endangered, select_rescue_candidates,
 };
-use uncentral_discovery::{LanCatalogBeacon, build_anonymous_nip94_model_event, publish_to_relay};
+use uncentral_discovery::{
+    LanCatalogBeacon, build_anonymous_nip94_model_event_with_ipfs, publish_to_relay,
+};
 use uncentral_hasher::{
     SynthesizedTorrent, apply_official_sha256_map, fetch_hf_official_sha256_map_for_kind,
     hash_and_verify_model, synthesize_hybrid_torrent,
@@ -42,6 +44,10 @@ use uncentral_ipc::{
     DaemonSnapshot, DaemonState, IPC_TOKEN_ENV, SeederCommand, SeederEvent, TorrentSwarmMetric,
     default_daemon_endpoint_path, default_daemon_pid_path, default_daemon_socket_path,
     default_socket_path, read_frame, verify_auth_command, write_frame,
+};
+use uncentral_ipfs::{
+    HostedIpfsModel, IpfsGatewayServer, IpfsGatewayState, UnixFsIndex, index_or_load_model_ipfs,
+    ipfs_indices_dir,
 };
 use uncentral_platform::{
     AppPaths, collect_system_snapshot, detect_hash_concurrency_for_path,
@@ -75,6 +81,14 @@ pub struct DaemonOptions {
     /// Optional disk budget in GiB for autonomously rescuing verified, permissive-licensed
     /// OpenFace endangered Tier-0 models/datasets (`None` = disabled).
     pub rescue_budget_gb: Option<u64>,
+    /// Enable self-contained IPFS indexing, Trustless HTTP Gateway, and optional libp2p Bitswap/DHT.
+    pub enable_ipfs: bool,
+    /// Optional libp2p Bitswap/Kademlia listen port (`0` = ephemeral; passed to `uncentral-seeder`).
+    pub ipfs_p2p_port: Option<u16>,
+    /// Optional bind address for the embedded zero-copy HTTP Trustless Gateway (e.g. `127.0.0.1:8089`).
+    pub ipfs_gateway_bind: Option<String>,
+    /// Optional UnixFS chunking profile override (`auto`, `compat`, `fast`).
+    pub ipfs_chunk_profile: Option<IpfsChunkProfile>,
 }
 
 impl Default for DaemonOptions {
@@ -90,6 +104,10 @@ impl Default for DaemonOptions {
             enable_control_ipc: true,
             disable_seeder: false,
             rescue_budget_gb: None,
+            enable_ipfs: false,
+            ipfs_p2p_port: None,
+            ipfs_gateway_bind: None,
+            ipfs_chunk_profile: None,
         }
     }
 }
@@ -162,6 +180,14 @@ pub struct DaemonViewModel {
     pub total_connected_peers: u32,
     pub seeder_running: bool,
     pub mirror_endpoint: Option<String>,
+    pub ipfs_enabled: bool,
+    pub ipfs_gateway_endpoint: Option<String>,
+    pub ipfs_p2p_active: bool,
+    pub ipfs_peer_id: Option<String>,
+    pub ipfs_listen_addrs: Vec<String>,
+    pub ipfs_uploaded_bytes: u64,
+    pub ipfs_connected_peers: u32,
+    pub ipfs_cids: HashMap<String, String>,
     pub scanning: bool,
     pub config: AppConfig,
     pub models: Vec<DetectedModel>,
@@ -192,6 +218,14 @@ impl Default for DaemonViewModel {
             total_connected_peers: 0,
             seeder_running: false,
             mirror_endpoint: None,
+            ipfs_enabled: false,
+            ipfs_gateway_endpoint: None,
+            ipfs_p2p_active: false,
+            ipfs_peer_id: None,
+            ipfs_listen_addrs: Vec::new(),
+            ipfs_uploaded_bytes: 0,
+            ipfs_connected_peers: 0,
+            ipfs_cids: HashMap::new(),
             scanning: true,
             config: AppConfig::default(),
             models: Vec::new(),
@@ -256,6 +290,7 @@ impl DaemonViewModel {
                     infohash_v2,
                     magnet_uri,
                     web_seed_url: m.web_seed_url.clone(),
+                    ipfs_cid: self.ipfs_cids.get(&m.id).cloned(),
                 }
             })
             .collect();
@@ -292,6 +327,13 @@ impl DaemonViewModel {
             models,
             active_downloads: self.active_downloads.clone(),
             endangered_openface: self.endangered_openface.clone(),
+            ipfs_enabled: self.ipfs_enabled,
+            ipfs_gateway_endpoint: self.ipfs_gateway_endpoint.clone(),
+            ipfs_p2p_active: self.ipfs_p2p_active,
+            ipfs_peer_id: self.ipfs_peer_id.clone(),
+            ipfs_listen_addrs: self.ipfs_listen_addrs.clone(),
+            ipfs_uploaded_bytes: self.ipfs_uploaded_bytes,
+            ipfs_connected_peers: self.ipfs_connected_peers,
         }
     }
 
@@ -536,6 +578,14 @@ async fn spawn_isolated_seeder(
         if options.port > 0 {
             cmd.arg("--port").arg(options.port.to_string());
         }
+        if options.enable_ipfs {
+            cmd.arg("--ipfs-p2p");
+            if let Some(ip) = options.ipfs_p2p_port
+                && ip > 0
+            {
+                cmd.arg("--ipfs-port").arg(ip.to_string());
+            }
+        }
         if network_mode.is_stealth() {
             cmd.arg("--stealth");
         }
@@ -574,6 +624,14 @@ async fn spawn_isolated_seeder(
             .stderr(Stdio::inherit());
         if options.port > 0 {
             cmd.arg("--port").arg(options.port.to_string());
+        }
+        if options.enable_ipfs {
+            cmd.arg("--ipfs-p2p");
+            if let Some(ip) = options.ipfs_p2p_port
+                && ip > 0
+            {
+                cmd.arg("--ipfs-port").arg(ip.to_string());
+            }
         }
         if network_mode.is_stealth() {
             cmd.arg("--stealth");
@@ -686,6 +744,62 @@ pub async fn run_control_plane(
         let _ = store.save_config(&config);
     }
 
+    // Merge CLI IPFS overrides with persisted AppConfig::ipfs
+    let mut ipfs_cfg_changed = false;
+    if options.enable_ipfs && !config.ipfs.enabled {
+        config.ipfs.enabled = true;
+        ipfs_cfg_changed = true;
+    }
+    if let Some(p) = options.ipfs_p2p_port {
+        config.ipfs.p2p_port = p;
+        ipfs_cfg_changed = true;
+    }
+    if let Some(ref bind) = options.ipfs_gateway_bind {
+        config.ipfs.gateway_bind = Some(bind.clone());
+        config.ipfs.enabled = true;
+        ipfs_cfg_changed = true;
+    }
+    if let Some(prof) = options.ipfs_chunk_profile {
+        config.ipfs.chunk_profile = prof;
+        ipfs_cfg_changed = true;
+    }
+    if ipfs_cfg_changed {
+        let _ = store.save_config(&config);
+    }
+
+    let mut effective_options = options.clone();
+    effective_options.enable_ipfs = config.ipfs.enabled;
+    if effective_options.ipfs_p2p_port.is_none() && config.ipfs.p2p_port > 0 {
+        effective_options.ipfs_p2p_port = Some(config.ipfs.p2p_port);
+    }
+
+    // Optional embedded self-contained zero-copy HTTP Trustless IPFS Gateway
+    let ipfs_gateway_state = IpfsGatewayState::new();
+    let mut ipfs_gateway_endpoint: Option<String> = None;
+    let mut ipfs_gateway_task: Option<tokio::task::JoinHandle<()>> = None;
+    if config.ipfs.enabled {
+        let bind_addr = config
+            .ipfs
+            .gateway_bind
+            .clone()
+            .unwrap_or_else(|| String::from("127.0.0.1:8089"));
+        match IpfsGatewayServer::bind(&bind_addr, Arc::clone(&ipfs_gateway_state)).await {
+            Ok(srv) => {
+                let ep = format!("http://{}", srv.local_addr());
+                info!(ipfs_gateway = %ep, "embedded zero-copy IPFS Trustless Gateway started");
+                ipfs_gateway_endpoint = Some(ep);
+                ipfs_gateway_task = Some(tokio::spawn(async move {
+                    if let Err(err) = srv.serve().await {
+                        warn!(error = %err, "embedded IPFS Trustless Gateway exited");
+                    }
+                }));
+            }
+            Err(err) => {
+                warn!(bind = %bind_addr, error = %err, "could not bind embedded IPFS Trustless Gateway");
+            }
+        }
+    }
+
     let mut points: LocalPointsState = store
         .get_encrypted_json("local_points_state")?
         .unwrap_or_default();
@@ -723,10 +837,10 @@ pub async fn run_control_plane(
     let mut rescan_pending = false;
     let mut live_swarm = LiveSwarmState::default();
 
-    let mut seeder: Option<ManagedSeeder> = if options.disable_seeder {
+    let mut seeder: Option<ManagedSeeder> = if effective_options.disable_seeder {
         None
     } else {
-        match spawn_isolated_seeder(&paths, &config.network_mode, &options).await {
+        match spawn_isolated_seeder(&paths, &config.network_mode, &effective_options).await {
             Ok(s) => Some(s),
             Err(err) => {
                 warn!(error = %err, "could not start uncentral-seeder child process yet");
@@ -752,6 +866,7 @@ pub async fn run_control_plane(
         &live_swarm,
         seeder.is_some(),
         mirror_endpoint.as_deref(),
+        ipfs_gateway_endpoint.as_deref(),
         panic_active,
         scanning,
     );
@@ -789,10 +904,20 @@ pub async fn run_control_plane(
         );
     }
 
-    // Non-blocking FS watcher
+    // Non-blocking FS watcher (initialized on blocking pool so deep spinning-HDD directory trees
+    // never stall the control-plane event loop on startup).
     let roots = ScanRoots::discover_default(&effective_extra_dirs);
     let (fs_tx, mut fs_rx) = mpsc::channel::<()>(4);
-    let _watcher = ModelWatcher::start(&roots, fs_tx).ok();
+    let watcher_roots = roots.clone();
+    let watcher_slot: Arc<Mutex<Option<ModelWatcher>>> = Arc::new(Mutex::new(None));
+    let watcher_slot_bg = Arc::clone(&watcher_slot);
+    tokio::task::spawn_blocking(move || {
+        if let Ok(w) = ModelWatcher::start(&watcher_roots, fs_tx) {
+            *watcher_slot_bg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(w);
+        }
+    });
 
     let (index_tx, mut index_rx) = mpsc::channel::<IndexUpdate>(32);
     let (dl_tx, mut dl_rx) = mpsc::channel::<DownloadUpdate>(16);
@@ -804,6 +929,7 @@ pub async fn run_control_plane(
     spawn_background_scan(
         roots.clone(),
         paths.db_path.clone(),
+        paths.cache_dir.clone(),
         master_key.clone(),
         config.clone(),
         index_tx.clone(),
@@ -849,13 +975,41 @@ pub async fn run_control_plane(
                         }
                         models = discovered;
                     }
-                    IndexUpdate::ModelReady(indexed, synth) => {
+                    IndexUpdate::ModelReady(indexed, synth, ipfs_ready) => {
                         let indexed = *indexed;
                         if let Some(slot) = models.iter_mut().find(|m| m.id == indexed.id) {
                             let user_toggle = slot.seeding_enabled;
                             *slot = indexed;
                             if !slot.verification.is_corrupted() {
                                 slot.seeding_enabled = user_toggle;
+                            }
+                            let mut model_ipfs_cid: Option<String> = None;
+                            if let Some((ref ipfs_idx, ref idx_path)) = ipfs_ready {
+                                let cid_str = ipfs_idx.root_cid.to_string_v1();
+                                live_swarm.ipfs_cids.insert(slot.id.clone(), cid_str.clone());
+                                model_ipfs_cid = Some(cid_str.clone());
+                                if slot.seeding_enabled && !slot.verification.is_corrupted() {
+                                    let file_paths: Vec<(String, PathBuf)> = slot
+                                        .files
+                                        .iter()
+                                        .map(|f| (f.relative_path.clone(), f.disk_path.clone()))
+                                        .collect();
+                                    ipfs_gateway_state.register_model(HostedIpfsModel {
+                                        model_id: slot.id.clone(),
+                                        index: Arc::clone(ipfs_idx),
+                                        file_paths: Arc::new(file_paths.clone()),
+                                    });
+                                    if let Some(s) = seeder.as_mut() {
+                                        let _ = s
+                                            .send_command(&SeederCommand::AddIpfsSeed {
+                                                model_id: slot.id.clone(),
+                                                root_cid: cid_str,
+                                                index_path: idx_path.clone(),
+                                                file_paths,
+                                            })
+                                            .await;
+                                    }
+                                }
                             }
                             if let Some(synth) = synth.map(|b| *b) {
                                 slot.infohash = Some(synth.infohash);
@@ -889,9 +1043,11 @@ pub async fn run_control_plane(
                                             .cloned()
                                             .collect();
                                         if !allowed_relays.is_empty()
-                                            && let Ok(ev) = build_anonymous_nip94_model_event(
+                                            && let Ok(ev) = build_anonymous_nip94_model_event_with_ipfs(
                                                 slot,
                                                 &synth.magnet_uri,
+                                                model_ipfs_cid.as_deref(),
+                                                config.ipfs.public_gateway_url.as_deref(),
                                             )
                                         {
                                             for relay in allowed_relays {
@@ -927,6 +1083,7 @@ pub async fn run_control_plane(
                             spawn_background_scan(
                                 r,
                                 paths.db_path.clone(),
+                                paths.cache_dir.clone(),
                                 master_key.clone(),
                                 config.clone(),
                                 index_tx.clone(),
@@ -947,6 +1104,7 @@ pub async fn run_control_plane(
                     &live_swarm,
                     seeder.is_some(),
                     mirror_endpoint.as_deref(),
+                    ipfs_gateway_endpoint.as_deref(),
                     panic_active,
                     scanning,
                 ) {
@@ -1019,6 +1177,7 @@ pub async fn run_control_plane(
                         &live_swarm,
                         seeder.is_some(),
                         mirror_endpoint.as_deref(),
+                        ipfs_gateway_endpoint.as_deref(),
                         panic_active,
                         scanning,
                     ) {
@@ -1049,6 +1208,7 @@ pub async fn run_control_plane(
                         spawn_background_scan(
                             r,
                             paths.db_path.clone(),
+                            paths.cache_dir.clone(),
                             master_key.clone(),
                             config.clone(),
                             index_tx.clone(),
@@ -1066,6 +1226,7 @@ pub async fn run_control_plane(
                     &live_swarm,
                     seeder.is_some(),
                     mirror_endpoint.as_deref(),
+                    ipfs_gateway_endpoint.as_deref(),
                     panic_active,
                     scanning,
                 ) {
@@ -1082,19 +1243,21 @@ pub async fn run_control_plane(
                         if config.master_seeding_enabled {
                             panic_active = false;
                             if seeder.is_none() && !options.disable_seeder {
-                                seeder =
-                                    spawn_isolated_seeder(&paths, &config.network_mode, &options)
-                                        .await
-                                        .ok();
-                                if seeder.is_some() {
-                                    epoch_tracker.reset_seeder_baselines();
-                                    reseed_enabled_models(
-                                        &models,
-                                        &paths.db_path,
-                                        &master_key,
-                                        &index_tx,
-                                    );
-                                }
+                                    seeder =
+                                        spawn_isolated_seeder(&paths, &config.network_mode, &effective_options)
+                                            .await
+                                            .ok();
+                                    if seeder.is_some() {
+                                        epoch_tracker.reset_seeder_baselines();
+                                        reseed_enabled_models(
+                                            &models,
+                                            &paths.db_path,
+                                            &paths.cache_dir,
+                                            &master_key,
+                                            &config,
+                                            &index_tx,
+                                        );
+                                    }
                             }
                         }
                         let _ = store.save_config(&config);
@@ -1117,19 +1280,21 @@ pub async fn run_control_plane(
                         if enabled {
                             panic_active = false;
                             if seeder.is_none() && !options.disable_seeder {
-                                seeder =
-                                    spawn_isolated_seeder(&paths, &config.network_mode, &options)
-                                        .await
-                                        .ok();
-                                if seeder.is_some() {
-                                    epoch_tracker.reset_seeder_baselines();
-                                    reseed_enabled_models(
-                                        &models,
-                                        &paths.db_path,
-                                        &master_key,
-                                        &index_tx,
-                                    );
-                                }
+                                    seeder =
+                                        spawn_isolated_seeder(&paths, &config.network_mode, &effective_options)
+                                            .await
+                                            .ok();
+                                    if seeder.is_some() {
+                                        epoch_tracker.reset_seeder_baselines();
+                                        reseed_enabled_models(
+                                            &models,
+                                            &paths.db_path,
+                                            &paths.cache_dir,
+                                            &master_key,
+                                            &config,
+                                            &index_tx,
+                                        );
+                                    }
                             }
                         }
                         let _ = store.save_config(&config);
@@ -1177,11 +1342,15 @@ pub async fn run_control_plane(
                                         spawn_single_model_index(
                                             m.clone(),
                                             paths.db_path.clone(),
+                                            paths.cache_dir.clone(),
                                             master_key.clone(),
+                                            config.ipfs.enabled,
+                                            config.ipfs.chunk_profile,
                                             index_tx.clone(),
                                         );
                                     }
                                 } else {
+                                    ipfs_gateway_state.unregister_model(&m.id);
                                     remove_seed_from_seeder(&m.id, &mut seeder).await;
                                 }
                                 reply_msg = Ok(format!(
@@ -1213,11 +1382,15 @@ pub async fn run_control_plane(
                                         spawn_single_model_index(
                                             m.clone(),
                                             paths.db_path.clone(),
+                                            paths.cache_dir.clone(),
                                             master_key.clone(),
+                                            config.ipfs.enabled,
+                                            config.ipfs.chunk_profile,
                                             index_tx.clone(),
                                         );
                                     }
                                 } else {
+                                    ipfs_gateway_state.unregister_model(&m.id);
                                     remove_seed_from_seeder(&m.id, &mut seeder).await;
                                 }
                                 reply_msg = Ok(format!(
@@ -1295,6 +1468,8 @@ pub async fn run_control_plane(
                                     profile: ProfileParam::Auto,
                                     dataset: is_dataset,
                                     magnet: None,
+                                    ipfs_cid: None,
+                                    ipfs_gateways: Vec::new(),
                                     peers: Vec::new(),
                                     extra_dirs: Vec::new(),
                                 };
@@ -1394,6 +1569,7 @@ pub async fn run_control_plane(
                             spawn_background_scan(
                                 r,
                                 paths.db_path.clone(),
+                                paths.cache_dir.clone(),
                                 master_key.clone(),
                                 config.clone(),
                                 index_tx.clone(),
@@ -1415,6 +1591,8 @@ pub async fn run_control_plane(
                             beacon.shutdown();
                         }
                         let _ = std::fs::remove_dir_all(&paths.staging_dir);
+                        let _ = std::fs::remove_dir_all(ipfs_indices_dir(&paths.cache_dir));
+                        ipfs_gateway_state.clear_all();
                         let _ = std::fs::remove_file(paths.cache_dir.join("daemon.log"));
                         let _ = store.wipe_transient_state();
                         let should_rotate =
@@ -1453,6 +1631,7 @@ pub async fn run_control_plane(
                 let overrides = store.load_override_events(since).unwrap_or_default();
                 let snap = collect_system_snapshot(&config, panic_active, 0, 0).await;
                 last_budget = evaluate_budget(&snap, &overrides);
+                ipfs_gateway_state.apply_budget(last_budget.is_paused(), last_budget.max_upload_bps);
                 apply_budget_to_seeder(&mut seeder, &last_budget, &mut last_sent_budget).await;
                 if update_view(
                     &view_state,
@@ -1465,6 +1644,7 @@ pub async fn run_control_plane(
                     &live_swarm,
                     seeder.is_some(),
                     mirror_endpoint.as_deref(),
+                    ipfs_gateway_endpoint.as_deref(),
                     panic_active,
                     scanning,
                 ) {
@@ -1502,6 +1682,7 @@ pub async fn run_control_plane(
                     spawn_background_scan(
                         r,
                         paths.db_path.clone(),
+                        paths.cache_dir.clone(),
                         master_key.clone(),
                         config.clone(),
                         index_tx.clone(),
@@ -1517,6 +1698,7 @@ pub async fn run_control_plane(
                         &live_swarm,
                         seeder.is_some(),
                         mirror_endpoint.as_deref(),
+                        ipfs_gateway_endpoint.as_deref(),
                         panic_active,
                         scanning,
                     ) {
@@ -1529,43 +1711,63 @@ pub async fn run_control_plane(
                 let overrides = store.load_override_events(since).unwrap_or_default();
                 let snap = collect_system_snapshot(&config, panic_active, 0, 0).await;
                 last_budget = evaluate_budget(&snap, &overrides);
+                ipfs_gateway_state.apply_budget(last_budget.is_paused(), last_budget.max_upload_bps);
                 apply_budget_to_seeder(&mut seeder, &last_budget, &mut last_sent_budget).await;
 
                 let has_active_seeds = models.iter().any(|m| m.seeding_enabled);
-                if !last_budget.is_paused() && has_active_seeds
+                let should_query_seeder = (!last_budget.is_paused() && has_active_seeds)
+                    || config.ipfs.enabled;
+                if should_query_seeder
                     && let Some(ref mut s) = seeder
                     && let Ok(SeederEvent::MetricsSnapshot {
                         current_upload_bps,
                         active_torrents,
+                        ipfs_p2p_active,
+                        ipfs_peer_id,
+                        ipfs_listen_addrs,
+                        ipfs_uploaded_bytes,
+                        ipfs_connected_peers,
                         ..
                     }) = s.send_command(&SeederCommand::QueryMetrics).await
                 {
-                    let hour = Local::now().hour();
-                    let is_night = !(6..22).contains(&hour);
-                    let delta = epoch_tracker.record_tick(
-                        &active_torrents,
-                        ADAPTIVE_TICK_SECS * 1000,
-                        is_night,
-                    );
-                    if delta > 0 {
-                        points.month_bytes_uploaded =
-                            points.month_bytes_uploaded.saturating_add(delta);
-                        points.total_bytes_uploaded =
-                            points.total_bytes_uploaded.saturating_add(delta);
-                        let _ = store.put_encrypted_json("local_points_state", &points);
+                    if !last_budget.is_paused() && has_active_seeds {
+                        let hour = Local::now().hour();
+                        let is_night = !(6..22).contains(&hour);
+                        let delta = epoch_tracker.record_tick(
+                            &active_torrents,
+                            ADAPTIVE_TICK_SECS * 1000,
+                            is_night,
+                        );
+                        if delta > 0 {
+                            points.month_bytes_uploaded =
+                                points.month_bytes_uploaded.saturating_add(delta);
+                            points.total_bytes_uploaded =
+                                points.total_bytes_uploaded.saturating_add(delta);
+                            let _ = store.put_encrypted_json("local_points_state", &points);
+                        }
+                        live_swarm.current_upload_bps = current_upload_bps;
+                        live_swarm.total_connected_peers = active_torrents
+                            .iter()
+                            .map(|t| t.connected_peers)
+                            .sum();
+                        live_swarm.swarm_metrics = active_torrents
+                            .into_iter()
+                            .map(|t| (t.model_id.clone(), t))
+                            .collect();
+                    } else {
+                        live_swarm.current_upload_bps = 0;
+                        live_swarm.total_connected_peers = 0;
                     }
-                    live_swarm.current_upload_bps = current_upload_bps;
-                    live_swarm.total_connected_peers = active_torrents
-                        .iter()
-                        .map(|t| t.connected_peers)
-                        .sum();
-                    live_swarm.swarm_metrics = active_torrents
-                        .into_iter()
-                        .map(|t| (t.model_id.clone(), t))
-                        .collect();
+                    live_swarm.ipfs_p2p_active = ipfs_p2p_active;
+                    live_swarm.ipfs_peer_id = ipfs_peer_id;
+                    live_swarm.ipfs_listen_addrs = ipfs_listen_addrs;
+                    live_swarm.ipfs_uploaded_bytes =
+                        ipfs_uploaded_bytes.saturating_add(ipfs_gateway_state.uploaded_bytes());
+                    live_swarm.ipfs_connected_peers = ipfs_connected_peers;
                 } else {
                     live_swarm.current_upload_bps = 0;
                     live_swarm.total_connected_peers = 0;
+                    live_swarm.ipfs_uploaded_bytes = ipfs_gateway_state.uploaded_bytes();
                 }
 
                 if update_view(
@@ -1579,6 +1781,7 @@ pub async fn run_control_plane(
                     &live_swarm,
                     seeder.is_some(),
                     mirror_endpoint.as_deref(),
+                    ipfs_gateway_endpoint.as_deref(),
                     panic_active,
                     scanning,
                 ) {
@@ -1628,6 +1831,7 @@ pub async fn run_control_plane(
                                 &live_swarm,
                                 seeder.is_some(),
                                 mirror_endpoint.as_deref(),
+                                ipfs_gateway_endpoint.as_deref(),
                                 panic_active,
                                 scanning,
                             ) {
@@ -1646,6 +1850,10 @@ pub async fn run_control_plane(
     if let Some(handle) = mirror_task {
         handle.abort();
     }
+    if let Some(handle) = ipfs_gateway_task {
+        handle.abort();
+    }
+    drop(watcher_slot);
     Ok(())
 }
 
@@ -1908,9 +2116,15 @@ pub fn resolve_model_index(models: &[DetectedModel], query: &str) -> Result<usiz
     }
 }
 
+type IpfsIndexReady = (Arc<UnixFsIndex>, PathBuf);
+
 enum IndexUpdate {
     Discovered(Vec<DetectedModel>),
-    ModelReady(Box<DetectedModel>, Option<Box<SynthesizedTorrent>>),
+    ModelReady(
+        Box<DetectedModel>,
+        Option<Box<SynthesizedTorrent>>,
+        Option<IpfsIndexReady>,
+    ),
     Finished,
 }
 
@@ -1928,6 +2142,12 @@ struct LiveSwarmState {
     swarm_metrics: HashMap<String, TorrentSwarmMetric>,
     active_downloads: Vec<DaemonDownloadJob>,
     endangered_openface: Vec<DaemonEndangeredEntry>,
+    ipfs_p2p_active: bool,
+    ipfs_peer_id: Option<String>,
+    ipfs_listen_addrs: Vec<String>,
+    ipfs_uploaded_bytes: u64,
+    ipfs_connected_peers: u32,
+    ipfs_cids: HashMap<String, String>,
 }
 
 fn spawn_openface_endangered_refresh(
@@ -1979,13 +2199,20 @@ async fn remove_seed_from_seeder(model_id: &str, seeder: &mut Option<ManagedSeed
                 model_id: model_id.to_owned(),
             })
             .await;
+        let _ = s
+            .send_command(&SeederCommand::RemoveIpfsSeed {
+                model_id: model_id.to_owned(),
+            })
+            .await;
     }
 }
 
 fn reseed_enabled_models(
     models: &[DetectedModel],
     db_path: &std::path::Path,
+    cache_dir: &std::path::Path,
     master_key: &uncentral_crypto::MasterKey,
+    config: &AppConfig,
     tx: &mpsc::Sender<IndexUpdate>,
 ) {
     for m in models {
@@ -1993,7 +2220,10 @@ fn reseed_enabled_models(
             spawn_single_model_index(
                 m.clone(),
                 db_path.to_path_buf(),
+                cache_dir.to_path_buf(),
                 master_key.clone(),
+                config.ipfs.enabled,
+                config.ipfs.chunk_profile,
                 tx.clone(),
             );
         }
@@ -2003,7 +2233,10 @@ fn reseed_enabled_models(
 fn spawn_single_model_index(
     mut model: DetectedModel,
     db_path: PathBuf,
+    cache_dir: PathBuf,
     master_key: uncentral_crypto::MasterKey,
+    ipfs_enabled: bool,
+    ipfs_profile: IpfsChunkProfile,
     tx: mpsc::Sender<IndexUpdate>,
 ) {
     tokio::spawn(async move {
@@ -2018,18 +2251,30 @@ fn spawn_single_model_index(
                 if let Err(err) = hash_and_verify_model(&mut model, store_opt.as_ref(), concurrency)
                 {
                     warn!(model = %model.display_name, error = %err, "hashing failed");
-                    return (model, None);
+                    return (model, None, None);
                 }
             }
             let synth = synthesize_hybrid_torrent(&model, store_opt.as_ref()).ok();
-            (model, synth)
+            let ipfs_ready = if ipfs_enabled {
+                index_or_load_model_ipfs(
+                    &model,
+                    ipfs_profile,
+                    &ipfs_indices_dir(&cache_dir),
+                    store_opt.as_ref(),
+                )
+                .ok()
+            } else {
+                None
+            };
+            (model, synth, ipfs_ready)
         })
         .await;
-        if let Ok((ready_model, synth)) = res {
+        if let Ok((ready_model, synth, ipfs_ready)) = res {
             let _ = tx
                 .send(IndexUpdate::ModelReady(
                     Box::new(ready_model),
                     synth.map(Box::new),
+                    ipfs_ready,
                 ))
                 .await;
         }
@@ -2072,6 +2317,7 @@ async fn sync_network_mode_to_seeder(mode: &NetworkMode, seeder: &mut Option<Man
 fn spawn_background_scan(
     roots: ScanRoots,
     db_path: PathBuf,
+    cache_dir: PathBuf,
     master_key: uncentral_crypto::MasterKey,
     config: AppConfig,
     tx: mpsc::Sender<IndexUpdate>,
@@ -2098,6 +2344,10 @@ fn spawn_background_scan(
             .zip(master_key.derive_identity_wrap_key().ok())
             .and_then(|(dek, wrap)| EncryptedStore::open(&db_path, dek, wrap).ok());
 
+        let indices_dir = ipfs_indices_dir(&cache_dir);
+        let ipfs_enabled = config.ipfs.enabled;
+        let ipfs_profile = config.ipfs.chunk_profile;
+
         for mut m in discovered {
             if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
                 let map = fetch_hf_official_sha256_map_for_kind(
@@ -2111,24 +2361,42 @@ fn spawn_background_scan(
             }
 
             let store_handle = store_opt.take();
+            let idx_dir_clone = indices_dir.clone();
             let hashed = tokio::task::spawn_blocking(move || {
                 let concurrency = detect_hash_concurrency_for_path(&m.root_path);
                 if let Err(err) = hash_and_verify_model(&mut m, store_handle.as_ref(), concurrency)
                 {
                     warn!(model = %m.display_name, error = %err, "hashing failed");
-                    return (store_handle, m, None);
+                    return (store_handle, m, None, None);
                 }
                 let synth = synthesize_hybrid_torrent(&m, store_handle.as_ref()).ok();
-                (store_handle, m, synth)
+                let ipfs_ready = if ipfs_enabled {
+                    match index_or_load_model_ipfs(
+                        &m,
+                        ipfs_profile,
+                        &idx_dir_clone,
+                        store_handle.as_ref(),
+                    ) {
+                        Ok(pair) => Some(pair),
+                        Err(err) => {
+                            warn!(model = %m.display_name, error = %err, "IPFS UnixFS indexing failed");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                (store_handle, m, synth, ipfs_ready)
             })
             .await;
 
-            if let Ok((returned_store, ready_model, synth)) = hashed {
+            if let Ok((returned_store, ready_model, synth, ipfs_ready)) = hashed {
                 store_opt = returned_store;
                 if tx
                     .send(IndexUpdate::ModelReady(
                         Box::new(ready_model),
                         synth.map(Box::new),
+                        ipfs_ready,
                     ))
                     .await
                     .is_err()
@@ -2191,6 +2459,7 @@ fn update_view(
     live_swarm: &LiveSwarmState,
     seeder_running: bool,
     mirror_endpoint: Option<&str>,
+    ipfs_gateway_endpoint: Option<&str>,
     panic_active: bool,
     scanning: bool,
 ) -> bool {
@@ -2255,6 +2524,14 @@ fn update_view(
         total_connected_peers: live_swarm.total_connected_peers,
         seeder_running,
         mirror_endpoint: mirror_endpoint.map(ToOwned::to_owned),
+        ipfs_enabled: config.ipfs.enabled,
+        ipfs_gateway_endpoint: ipfs_gateway_endpoint.map(ToOwned::to_owned),
+        ipfs_p2p_active: live_swarm.ipfs_p2p_active,
+        ipfs_peer_id: live_swarm.ipfs_peer_id.clone(),
+        ipfs_listen_addrs: live_swarm.ipfs_listen_addrs.clone(),
+        ipfs_uploaded_bytes: live_swarm.ipfs_uploaded_bytes,
+        ipfs_connected_peers: live_swarm.ipfs_connected_peers,
+        ipfs_cids: live_swarm.ipfs_cids.clone(),
         scanning,
         config: config.clone(),
         models: models.to_vec(),

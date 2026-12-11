@@ -31,6 +31,8 @@ uncentral-ipc = { workspace = true }
 uncentral-updater = { workspace = true }
 uncentral-agent = { workspace = true }
 uncentral-daemon = { workspace = true }
+uncentral-ipfs = { workspace = true }
+walkdir = { workspace = true }
 directories = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }

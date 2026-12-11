@@ -170,6 +170,10 @@ pub struct CatalogListing {
     pub web_seed_url: Option<String>,
     #[serde(default)]
     pub verified_hint: Option<String>,
+    #[serde(default)]
+    pub ipfs_cid: Option<String>,
+    #[serde(default)]
+    pub ipfs_gateway: Option<String>,
     pub publisher_pubkey: String,
     pub published_at: i64,
 }
@@ -181,9 +185,21 @@ pub fn build_anonymous_nip94_model_event(
     model: &DetectedModel,
     magnet_uri: &str,
 ) -> Result<NostrEvent, DiscoveryError> {
+    build_anonymous_nip94_model_event_with_ipfs(model, magnet_uri, None, None)
+}
+
+/// Builds an **unlinkable** signed Nostr NIP-94 (`kind: 1063`) event advertising both BitTorrent
+/// and optional IPFS CIDv1 / Trustless Gateway metadata.
+pub fn build_anonymous_nip94_model_event_with_ipfs(
+    model: &DetectedModel,
+    magnet_uri: &str,
+    ipfs_cid: Option<&str>,
+    ipfs_gateway: Option<&str>,
+) -> Result<NostrEvent, DiscoveryError> {
     let mut ephemeral = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut ephemeral);
-    let res = build_nip94_model_event(&ephemeral, model, magnet_uri);
+    let res =
+        build_nip94_model_event_with_ipfs(&ephemeral, model, magnet_uri, ipfs_cid, ipfs_gateway);
     for b in &mut ephemeral {
         // SAFETY: volatile write prevents dead-store elimination of the ephemeral secret seed.
         unsafe { std::ptr::write_volatile(b, 0) };
@@ -196,6 +212,17 @@ pub fn build_nip94_model_event(
     nostr_secret_seed: &[u8; 32],
     model: &DetectedModel,
     magnet_uri: &str,
+) -> Result<NostrEvent, DiscoveryError> {
+    build_nip94_model_event_with_ipfs(nostr_secret_seed, model, magnet_uri, None, None)
+}
+
+/// Builds a signed Nostr NIP-94 (`kind: 1063`) event with optional IPFS CIDv1 and gateway tags.
+pub fn build_nip94_model_event_with_ipfs(
+    nostr_secret_seed: &[u8; 32],
+    model: &DetectedModel,
+    magnet_uri: &str,
+    ipfs_cid: Option<&str>,
+    ipfs_gateway: Option<&str>,
 ) -> Result<NostrEvent, DiscoveryError> {
     let infohash = model.infohash.ok_or(DiscoveryError::InvalidKey)?;
     let (shared_topic, legacy_topic) = if model.is_dataset() {
@@ -239,6 +266,13 @@ pub fn build_nip94_model_event(
     }
     if model.verification.is_official_verified() {
         tags.push(vec![String::from("verified"), String::from("hf-sha256")]);
+    }
+    if let Some(cid) = ipfs_cid.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(vec![String::from("ipfs"), cid.to_owned()]);
+        tags.push(vec![String::from("i"), format!("ipfs:{cid}")]);
+    }
+    if let Some(gw) = ipfs_gateway.and_then(sanitize_public_https_url) {
+        tags.push(vec![String::from("ipfs_gateway"), gw]);
     }
 
     let created_at = chrono::Utc::now().timestamp();
@@ -301,6 +335,27 @@ pub fn parse_and_verify_nip94_listing(
         .tag_value("verified")
         .filter(|v| matches!(*v, "hf-sha256" | "openface-witness"))
         .map(str::to_owned);
+    let ipfs_cid = event
+        .tag_value("ipfs")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            event.tags.iter().find_map(|t| {
+                if t.first().map(String::as_str) == Some("i") {
+                    t.get(1)
+                        .and_then(|v| v.strip_prefix("ipfs:"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        });
+    let ipfs_gateway = event
+        .tag_value("ipfs_gateway")
+        .and_then(sanitize_public_https_url);
 
     Ok(CatalogListing {
         display_name,
@@ -314,6 +369,8 @@ pub fn parse_and_verify_nip94_listing(
         magnet_uri,
         web_seed_url: event.tag_value("url").and_then(sanitize_public_https_url),
         verified_hint,
+        ipfs_cid,
+        ipfs_gateway,
         publisher_pubkey: event.pubkey.clone(),
         published_at: event.created_at,
     })

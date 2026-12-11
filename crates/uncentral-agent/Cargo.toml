@@ -21,6 +21,7 @@ uncentral-adaptive = { workspace = true }
 uncentral-points = { workspace = true }
 uncentral-discovery = { workspace = true }
 uncentral-platform = { workspace = true }
+uncentral-ipfs = { workspace = true }
 walkdir = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }

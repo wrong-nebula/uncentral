@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use uncentral_core::{
-    AppConfig, DetectedModel, LicensePolicy, ModelEcosystem, ModelFile, VerificationStatus,
-    format_bytes_human,
+    AppConfig, DetectedModel, IpfsChunkProfile, LicensePolicy, ModelEcosystem, ModelFile,
+    VerificationStatus, format_bytes_human,
 };
-use uncentral_discovery::{build_anonymous_nip94_model_event, publish_to_relay};
+use uncentral_discovery::{build_anonymous_nip94_model_event_with_ipfs, publish_to_relay};
 use uncentral_hasher::{
     TorrentProfile, hash_and_verify_model, synthesize_hybrid_torrent_with_options,
 };
+use uncentral_ipfs::build_unixfs_index;
 use uncentral_license::{classify_license_str, detect_model_license};
 use uncentral_platform::detect_hash_concurrency_for_path;
 use uncentral_scanner::dataset_guard::{DatasetSafetyReport, validate_dataset_files};
@@ -31,6 +32,8 @@ pub struct PublishOptions {
     pub out_torrent: Option<PathBuf>,
     pub broadcast_nostr: bool,
     pub profile: Option<TorrentProfile>,
+    pub include_ipfs: bool,
+    pub ipfs_chunk_profile: Option<IpfsChunkProfile>,
 }
 
 /// Receipt returned by [`publish_local_asset`].
@@ -48,6 +51,7 @@ pub struct PublishReceipt {
     pub infohash_v2: Option<String>,
     pub piece_length: u64,
     pub magnet_uri: String,
+    pub ipfs_cid: Option<String>,
     pub torrent_path: Option<String>,
     pub nostr_event_id: String,
     pub relays_published: Vec<String>,
@@ -151,9 +155,30 @@ pub async fn publish_local_asset(
         written_torrent = Some(crate::redact_home_path(out_path));
     }
 
+    // Optional deterministic IPFS UnixFS CIDv1 computation (zero-copy)
+    let ipfs_cid = if opts.include_ipfs || config.ipfs.enabled {
+        let chunk_profile = opts.ipfs_chunk_profile.unwrap_or(config.ipfs.chunk_profile);
+        let chunk_size = chunk_profile.chunk_size_for_bytes(model.total_bytes);
+        let file_paths: Vec<(String, PathBuf)> = model
+            .files
+            .iter()
+            .map(|f| (f.relative_path.clone(), f.disk_path.clone()))
+            .collect();
+        let idx = build_unixfs_index(&file_paths, chunk_size)
+            .context("computing UnixFS CIDv1 for publish")?;
+        Some(idx.root_cid.to_string_v1())
+    } else {
+        None
+    };
+
     // Build signed anonymous NIP-94 event (ephemeral keypair so publisher identity stays unlinkable)
-    let nip94 = build_anonymous_nip94_model_event(&model, &synth.magnet_uri)
-        .context("signing anonymous Nostr NIP-94 event")?;
+    let nip94 = build_anonymous_nip94_model_event_with_ipfs(
+        &model,
+        &synth.magnet_uri,
+        ipfs_cid.as_deref(),
+        config.ipfs.public_gateway_url.as_deref(),
+    )
+    .context("signing anonymous Nostr NIP-94 event")?;
 
     let mut relays_published = Vec::new();
     let mut relay_errors = Vec::new();
@@ -184,6 +209,7 @@ pub async fn publish_local_asset(
         infohash_v2: synth.infohash.v2.map(|h| h.to_hex()),
         piece_length: synth.piece_length,
         magnet_uri: synth.magnet_uri,
+        ipfs_cid,
         torrent_path: written_torrent,
         nostr_event_id: nip94.id,
         relays_published,
@@ -280,6 +306,8 @@ mod tests {
                 out_torrent: Some(out_torrent.clone()),
                 broadcast_nostr: false,
                 profile: None,
+                include_ipfs: true,
+                ipfs_chunk_profile: None,
             },
             &AppConfig::default(),
         )
@@ -289,6 +317,12 @@ mod tests {
         assert_eq!(receipt.kind, "dataset");
         assert!(receipt.auto_seed_eligible);
         assert!(receipt.magnet_uri.starts_with("magnet:?"));
+        assert!(
+            receipt
+                .ipfs_cid
+                .as_deref()
+                .is_some_and(|c| c.starts_with("bafy"))
+        );
         assert!(out_torrent.exists());
         assert_eq!(receipt.nostr_event_id.len(), 64);
 
@@ -308,6 +342,8 @@ mod tests {
                 out_torrent: None,
                 broadcast_nostr: false,
                 profile: None,
+                include_ipfs: false,
+                ipfs_chunk_profile: None,
             },
             &AppConfig::default(),
         )

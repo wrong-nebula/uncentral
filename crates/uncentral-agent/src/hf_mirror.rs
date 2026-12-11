@@ -454,6 +454,8 @@ async fn resolve_or_fetch_asset(
         profile: crate::planner::ProfileParam::Auto,
         dataset: is_dataset,
         magnet: None,
+        ipfs_cid: None,
+        ipfs_gateways: Vec::new(),
         peers: Vec::new(),
         extra_dirs: ctx.config.extra_scan_dirs.clone(),
     };

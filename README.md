@@ -89,6 +89,15 @@ uncentral-ctl ensure open/clean-corpus --dataset --verify --json
 # Direct zero-HF P2P install from a BitTorrent magnet URI (BEP-5 DHT + LAN LSD + BEP-9 ut_metadata + BEP-52)
 uncentral-ctl download-magnet "magnet:?xt=urn:btih:..." --repo-id org/model
 
+# Self-contained IPFS (zero Kubo needed; auto uses 1 MiB chunks for >10 GiB weights, 256 KiB otherwise)
+uncentral-ctl daemon start --ipfs --ipfs-p2p-port 4001 --ipfs-gateway-bind 127.0.0.1:8089
+uncentral-ctl ipfs status
+uncentral-ctl ipfs cid ./my-model
+uncentral-ctl ipfs serve --bind 0.0.0.0:8089                    # Standalone zero-copy Trustless HTTP Gateway
+uncentral-ctl ipfs download bafy... --repo-id org/model         # Verified IPIP-402 Trustless Gateway install
+uncentral-ctl ipfs provider add pinata --endpoint https://api.pinata.cloud/psa --token "$TOKEN"
+uncentral-ctl ipfs provider pin my-model --provider pinata
+
 # Standalone local transparent HF_ENDPOINT mirror (zero code changes in transformers, vLLM, MLX, datasets)
 uncentral-ctl mirror --port 7869
 HF_ENDPOINT=http://127.0.0.1:7869 python -c "from transformers import AutoModel; ..."
@@ -123,6 +132,10 @@ State paths can also be relocated for containers or multi-instance setups via `U
 ```bash
 # Headless CLI + daemon + seeder only (no Node/GTK/WebKit/D-Bus needed)
 cargo build --release
+
+# Headless build with opt-in embedded pure-Rust libp2p IPFS Bitswap + Amino DHT node
+cargo build --release -p uncentral-cli
+cargo build --release -p uncentral-seeder --features ipfs-p2p
 
 # Optional interactive TUI powered by tui-sdk.dev (compiles to a ~2 MB native binary with scriptc)
 (cd tui && npm ci && npm run dev -- --demo)

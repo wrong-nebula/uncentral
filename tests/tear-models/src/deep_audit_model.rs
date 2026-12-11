@@ -182,6 +182,8 @@ impl Host for ExfilHost {
                     out_torrent: Some(out_torrent.clone()),
                     broadcast_nostr: false,
                     profile: None,
+                    include_ipfs: false,
+                    ipfs_chunk_profile: None,
                 };
                 let res = rt.block_on(publish_local_asset(&opts, &AppConfig::default()));
                 let leaked = match res {

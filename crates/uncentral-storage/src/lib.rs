@@ -41,6 +41,17 @@ pub struct CachedTorrentRecord {
     pub torrent_bytes: Vec<u8>,
 }
 
+/// Cached UnixFS CIDv1 metadata record keyed by `(model_id, content_fingerprint, chunk_size)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedIpfsDagRecord {
+    pub model_id: String,
+    pub content_fingerprint: String,
+    pub chunk_size: u32,
+    pub root_cid: String,
+    pub block_count: u64,
+    pub index_file_name: String,
+}
+
 /// Recorded user manual override event for adaptive habit learning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverrideEvent {
@@ -142,6 +153,13 @@ impl EncryptedStore {
                 infohash_v1 TEXT,
                 infohash_v2 TEXT,
                 torrent_bytes BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ipfs_dag_cache (
+                model_id TEXT PRIMARY KEY NOT NULL,
+                content_fingerprint TEXT NOT NULL,
+                chunk_size INTEGER NOT NULL,
+                ciphertext BLOB NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS model_preferences (
@@ -365,6 +383,83 @@ impl EncryptedStore {
         Ok(())
     }
 
+    /// Looks up a cached UnixFS IPFS DAG record if both `content_fingerprint` and `chunk_size` match.
+    pub fn get_cached_ipfs_dag(
+        &self,
+        model_id: &str,
+        content_fingerprint: &str,
+        chunk_size: u32,
+    ) -> Result<Option<CachedIpfsDagRecord>, StorageError> {
+        let key = Self::hashed_model_key(model_id);
+        let row: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT ciphertext FROM ipfs_dag_cache
+                 WHERE model_id = ?1 AND content_fingerprint = ?2 AND chunk_size = ?3",
+                params![key, content_fingerprint, i64::from(chunk_size)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match row {
+            Some(ct) => {
+                let aad = format!("uncentral:ipfs-dag:{key}");
+                let pt = self.dek.open(aad.as_bytes(), &ct)?;
+                Ok(Some(serde_json::from_slice(&pt)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Inserts or replaces an encrypted UnixFS IPFS DAG metadata cache entry.
+    pub fn upsert_cached_ipfs_dag(&self, rec: &CachedIpfsDagRecord) -> Result<(), StorageError> {
+        let key = Self::hashed_model_key(&rec.model_id);
+        let aad = format!("uncentral:ipfs-dag:{key}");
+        let plaintext = serde_json::to_vec(rec)?;
+        let ciphertext = self.dek.seal(aad.as_bytes(), &plaintext)?;
+        self.conn.execute(
+            "INSERT INTO ipfs_dag_cache (model_id, content_fingerprint, chunk_size, ciphertext)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(model_id) DO UPDATE SET
+               content_fingerprint = excluded.content_fingerprint,
+               chunk_size = excluded.chunk_size,
+               ciphertext = excluded.ciphertext",
+            params![
+                key,
+                rec.content_fingerprint,
+                i64::from(rec.chunk_size),
+                ciphertext
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persists an IPFS Pinning Service API bearer token AEAD-encrypted at rest.
+    pub fn put_ipfs_provider_token(
+        &self,
+        provider_name: &str,
+        token: &str,
+    ) -> Result<(), StorageError> {
+        let key = format!("ipfs_provider_token:{provider_name}");
+        self.put_encrypted_json(&key, &token.to_owned())
+    }
+
+    /// Loads an AEAD-encrypted IPFS Pinning Service API bearer token.
+    pub fn get_ipfs_provider_token(
+        &self,
+        provider_name: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let key = format!("ipfs_provider_token:{provider_name}");
+        self.get_encrypted_json(&key)
+    }
+
+    /// Removes a stored IPFS Pinning Service API bearer token.
+    pub fn delete_ipfs_provider_token(&self, provider_name: &str) -> Result<(), StorageError> {
+        let key = format!("ipfs_provider_token:{provider_name}");
+        self.conn
+            .execute("DELETE FROM kv_encrypted WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     /// Returns an explicit user override for a model's seeding toggle, if set.
     pub fn get_model_seeding_override(&self, model_id: &str) -> Result<Option<bool>, StorageError> {
         let key = Self::hashed_model_key(model_id);
@@ -476,6 +571,7 @@ impl EncryptedStore {
         self.conn.execute_batch(
             "
             DELETE FROM torrent_cache;
+            DELETE FROM ipfs_dag_cache;
             DELETE FROM file_hash_cache;
             DELETE FROM model_preferences;
             DELETE FROM override_events;

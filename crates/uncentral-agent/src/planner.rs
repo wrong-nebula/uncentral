@@ -138,6 +138,10 @@ pub struct ModelEnsureSpec {
     #[serde(default)]
     pub magnet: Option<String>,
     #[serde(default)]
+    pub ipfs_cid: Option<String>,
+    #[serde(default)]
+    pub ipfs_gateways: Vec<String>,
+    #[serde(default)]
     pub peers: Vec<String>,
     #[serde(default)]
     pub extra_dirs: Vec<PathBuf>,
@@ -786,6 +790,29 @@ async fn run_ensure_model(
     } else {
         "Hugging Face"
     };
+
+    // 1a. If caller explicitly passed an IPFS CID, install directly via Trustless IPFS Gateway (zero HF contact).
+    if let Some(ref cid_str) = spec.ipfs_cid {
+        let snap = download_ipfs_to_hf_cache(
+            cid_str,
+            &spec.repo_id,
+            &spec.rev,
+            spec.dataset,
+            &spec.ipfs_gateways,
+            paths,
+            &config,
+        )
+        .await?;
+        return Ok(json!({
+            "repo_id": spec.repo_id,
+            "rev": spec.rev,
+            "cache_hit": false,
+            "ecosystem": ecosystem_label,
+            "snapshot_path": redact_home_path(&snap),
+            "source": "ipfs_trustless_gateway",
+            "ipfs_cid": cid_str,
+        }));
+    }
 
     // 1. If caller explicitly passed a magnet URI, install directly from P2P swarm (zero HF contact).
     if let Some(ref magnet) = spec.magnet {
@@ -1479,6 +1506,91 @@ fn openface_matches_infohash(
     v1_ok || v2_ok
 }
 
+/// Downloads a model or pure-data dataset directly from a verified IPFS CIDv1/CIDv0 using
+/// IPIP-402 Trustless Gateways (local self-contained server, custom provider gateways, or public
+/// gateways), verifying every block's SHA-256 CID and enforcing the 5-layer dataset anti-malware
+/// guard before committing atomically into the native Hugging Face cache.
+pub async fn download_ipfs_to_hf_cache(
+    cid_str: &str,
+    repo_id: &str,
+    rev: &str,
+    is_dataset: bool,
+    extra_gateways: &[String],
+    paths: &AppPaths,
+    config: &AppConfig,
+) -> Result<PathBuf> {
+    let root_cid: uncentral_ipfs::Cid = cid_str
+        .parse()
+        .with_context(|| format!("invalid IPFS CID '{cid_str}'"))?;
+
+    let mut gateways: Vec<String> = Vec::new();
+    for g in extra_gateways {
+        if !g.trim().is_empty() && !gateways.contains(g) {
+            gateways.push(g.clone());
+        }
+    }
+    if let Some(ref local_bind) = config.ipfs.gateway_bind {
+        let local_url = if local_bind.starts_with("http://") || local_bind.starts_with("https://") {
+            local_bind.clone()
+        } else {
+            format!("http://{local_bind}")
+        };
+        if !gateways.contains(&local_url) {
+            gateways.push(local_url);
+        }
+    }
+    for provider in &config.ipfs.providers {
+        if let Some(ref gw) = provider.gateway_url
+            && !gw.trim().is_empty()
+            && !gateways.contains(gw)
+        {
+            gateways.push(gw.clone());
+        }
+    }
+    for g in &config.ipfs.trustless_gateways {
+        if !g.trim().is_empty() && !gateways.contains(g) {
+            gateways.push(g.clone());
+        }
+    }
+
+    let safe_slot = repo_id.replace('/', "--");
+    let staging = paths.staging_dir.join(format!(
+        "ipfs-{safe_slot}-{}",
+        &root_cid.to_string_v1()[..12]
+    ));
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+
+    let downloaded = uncentral_ipfs::download_cid_to_staging(
+        &root_cid,
+        &gateways,
+        &staging,
+        is_dataset,
+        None,
+        &config.network_mode,
+    )
+    .await
+    .with_context(|| format!("downloading verified IPFS CID {root_cid}"))?;
+
+    let staged_files: Vec<StagedFile> = downloaded
+        .into_iter()
+        .map(|f| StagedFile {
+            relative_path: f.relative_path,
+            staged_path: f.staged_path,
+            expected_sha256: Some(f.sha256_hex),
+            is_lfs: f.size_bytes > 10 * 1024 * 1024,
+        })
+        .collect();
+
+    let hub_dir = default_hf_hub_cache_dir();
+    let snapshot_dir = if is_dataset {
+        commit_to_huggingface_dataset_cache(&hub_dir, repo_id, rev, &staged_files)?
+    } else {
+        commit_to_huggingface_cache(&hub_dir, repo_id, rev, &staged_files)?
+    };
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    Ok(snapshot_dir)
+}
+
 /// Resolves a repository on behalf of the local `HF_ENDPOINT` mirror server: checks local cache
 /// first, then tries BEP-19 HF web seeds (unless `offline_p2p_only`) and automatic P2P fallback
 /// (Pirate Face -> Nostr NIP-94 -> BitTorrent). `Send`-safe for multi-threaded async HTTP servers.
@@ -1546,7 +1658,7 @@ pub async fn ensure_model_for_mirror(
     if fallback_magnet.is_none()
         && let Some(ref pf) = pf_listing
     {
-        fallback_magnet = pf.magnet.clone();
+        fallback_magnet.clone_from(&pf.magnet);
         prebuilt = fetch_pirateface_torrent(pf, &config.network_mode)
             .await
             .ok()
@@ -1562,7 +1674,10 @@ pub async fn ensure_model_for_mirror(
             .flatten();
     }
 
-    if fallback_magnet.is_none() {
+    let mut fallback_ipfs_cid = spec.ipfs_cid.clone();
+    let mut fallback_ipfs_gateways = spec.ipfs_gateways.clone();
+
+    if fallback_magnet.is_none() || fallback_ipfs_cid.is_none() {
         for relay in &config.nostr_relays {
             if let NetworkMode::Stealth(ref cfg) = config.network_mode
                 && !cfg.is_relay_allowed(relay)
@@ -1577,40 +1692,97 @@ pub async fn ensure_model_for_mirror(
                         || l.display_name.eq_ignore_ascii_case(&spec.repo_id)
                 })
             {
-                fallback_magnet = Some(hit.magnet_uri);
+                if fallback_magnet.is_none() {
+                    fallback_magnet = Some(hit.magnet_uri);
+                }
+                if fallback_ipfs_cid.is_none() && hit.ipfs_cid.is_some() {
+                    fallback_ipfs_cid = hit.ipfs_cid;
+                    if let Some(gw) = hit.ipfs_gateway
+                        && !fallback_ipfs_gateways.contains(&gw)
+                    {
+                        fallback_ipfs_gateways.push(gw);
+                    }
+                }
                 break;
             }
         }
     }
 
-    let magnet = fallback_magnet.ok_or_else(|| {
-        anyhow::anyhow!(
-            "HF_ENDPOINT mirror could not locate a magnet listing for '{}'",
-            spec.repo_id
+    if let Some(magnet) = fallback_magnet {
+        let explicit_peers: Vec<SocketAddr> = spec
+            .peers
+            .iter()
+            .filter_map(|p| p.parse::<SocketAddr>().ok())
+            .collect();
+        match download_magnet_to_hf_cache(
+            &magnet,
+            &spec.repo_id,
+            &spec.rev,
+            spec.dataset,
+            &explicit_peers,
+            prebuilt.as_deref(),
+            paths,
+            config,
         )
-    })?;
-    let explicit_peers: Vec<SocketAddr> = spec
-        .peers
-        .iter()
-        .filter_map(|p| p.parse::<SocketAddr>().ok())
-        .collect();
-    let snap = download_magnet_to_hf_cache(
-        &magnet,
-        &spec.repo_id,
-        &spec.rev,
-        spec.dataset,
-        &explicit_peers,
-        prebuilt.as_deref(),
-        paths,
-        config,
+        .await
+        {
+            Ok(snap) => {
+                return Ok(json!({
+                    "repo_id": spec.repo_id,
+                    "cache_hit": false,
+                    "snapshot_path": redact_home_path(&snap),
+                    "source": "p2p_bittorrent_offline_mirror",
+                }));
+            }
+            Err(bt_err) => {
+                if let Some(ref cid_str) = fallback_ipfs_cid {
+                    let snap = download_ipfs_to_hf_cache(
+                        cid_str,
+                        &spec.repo_id,
+                        &spec.rev,
+                        spec.dataset,
+                        &fallback_ipfs_gateways,
+                        paths,
+                        config,
+                    )
+                    .await?;
+                    return Ok(json!({
+                        "repo_id": spec.repo_id,
+                        "cache_hit": false,
+                        "snapshot_path": redact_home_path(&snap),
+                        "source": "ipfs_trustless_gateway_fallback",
+                        "ipfs_cid": cid_str,
+                    }));
+                }
+                return Err(bt_err);
+            }
+        }
+    }
+
+    if let Some(ref cid_str) = fallback_ipfs_cid {
+        let snap = download_ipfs_to_hf_cache(
+            cid_str,
+            &spec.repo_id,
+            &spec.rev,
+            spec.dataset,
+            &fallback_ipfs_gateways,
+            paths,
+            config,
+        )
+        .await?;
+        return Ok(json!({
+            "repo_id": spec.repo_id,
+            "cache_hit": false,
+            "snapshot_path": redact_home_path(&snap),
+            "source": "ipfs_trustless_gateway",
+            "ipfs_cid": cid_str,
+        }));
+    }
+
+    bail!(
+        "HF_ENDPOINT mirror could not locate a BitTorrent magnet or IPFS CID listing for '{}'",
+        spec.repo_id
     )
-    .await?;
-    Ok(json!({
-        "repo_id": spec.repo_id,
-        "cache_hit": false,
-        "snapshot_path": redact_home_path(&snap),
-        "source": "p2p_bittorrent_offline_mirror",
-    }))
 }
 
 fn validate_remote_rel_path(rel: &str) -> Result<PathBuf> {

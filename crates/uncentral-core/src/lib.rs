@@ -466,6 +466,105 @@ pub fn is_onion_url(url: &str) -> bool {
     host.to_ascii_lowercase().ends_with(".onion")
 }
 
+/// UnixFS chunk-size profile for deterministic IPFS CIDv1 indexing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpfsChunkProfile {
+    /// `1 MiB` chunks for models >10 GiB (4× fewer DAG blocks), `256 KiB` otherwise.
+    #[default]
+    Auto,
+    /// `256 KiB` chunks everywhere (matches default `ipfs add --cid-version=1 --raw-leaves`).
+    Compat,
+    /// `1 MiB` chunks everywhere (matches `ipfs add --chunker=size-1048576`).
+    Fast,
+}
+
+impl IpfsChunkProfile {
+    /// Threshold above which [`Self::Auto`] selects 1 MiB UnixFS chunks (10 GiB).
+    pub const LARGE_MODEL_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+    /// Standard Kubo-compatible 256 KiB chunk size.
+    pub const CHUNK_256_KIB: usize = 262_144;
+    /// High-throughput 1 MiB chunk size for multi-gigabyte weights.
+    pub const CHUNK_1_MIB: usize = 1_048_576;
+
+    /// Resolves the exact UnixFS chunk size in bytes for an asset of `total_bytes`.
+    pub const fn chunk_size_for_bytes(self, total_bytes: u64) -> usize {
+        match self {
+            Self::Compat => Self::CHUNK_256_KIB,
+            Self::Fast => Self::CHUNK_1_MIB,
+            Self::Auto => {
+                if total_bytes > Self::LARGE_MODEL_THRESHOLD_BYTES {
+                    Self::CHUNK_1_MIB
+                } else {
+                    Self::CHUNK_256_KIB
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for IpfsChunkProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Compat => f.write_str("compat"),
+            Self::Fast => f.write_str("fast"),
+        }
+    }
+}
+
+/// Configuration for an external IPFS Pinning Service API (PSA v1) provider.
+///
+/// Bearer tokens are stored separately AEAD-encrypted inside `EncryptedStore`, never here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpfsProviderConfig {
+    /// Short user-chosen name (e.g. `pinata`, `filebase`, `my-psa`).
+    pub name: String,
+    /// PSA v1 base endpoint URL (e.g. `https://api.pinata.cloud/psa`).
+    pub endpoint: String,
+    /// Optional matching trustless gateway URL for this provider.
+    #[serde(default)]
+    pub gateway_url: Option<String>,
+}
+
+/// Self-contained IPFS hosting, gateway, and provider configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpfsConfig {
+    /// Enable self-contained IPFS indexing & hosting inside the daemon.
+    pub enabled: bool,
+    /// UnixFS chunking profile (`auto`: 1 MiB >10 GiB / 256 KiB otherwise).
+    pub chunk_profile: IpfsChunkProfile,
+    /// Optional libp2p Bitswap/Kademlia listen port when compiled with `--features ipfs-p2p` (`0` = ephemeral).
+    pub p2p_port: u16,
+    /// Optional local bind address for the embedded zero-copy Trustless HTTP Gateway (e.g. `127.0.0.1:8089`).
+    pub gateway_bind: Option<String>,
+    /// Optional externally reachable gateway URL advertised alongside NIP-94 CIDs.
+    pub public_gateway_url: Option<String>,
+    /// Ordered trustless IPFS gateways (`IPIP-402`) used for verified block/CAR fetching.
+    pub trustless_gateways: Vec<String>,
+    /// Configured external Pinning Service API (PSA v1) providers.
+    pub providers: Vec<IpfsProviderConfig>,
+}
+
+impl Default for IpfsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            chunk_profile: IpfsChunkProfile::Auto,
+            p2p_port: 0,
+            gateway_bind: None,
+            public_gateway_url: None,
+            trustless_gateways: vec![
+                String::from("https://trustless-gateway.link"),
+                String::from("https://dweb.link"),
+                String::from("https://ipfs.io"),
+            ],
+            providers: Vec::new(),
+        }
+    }
+}
+
 /// Top-level user configuration persisted locally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -481,6 +580,8 @@ pub struct AppConfig {
     pub extra_scan_dirs: Vec<PathBuf>,
     pub nostr_relays: Vec<String>,
     pub estimated_uplink_bps: u64,
+    #[serde(default)]
+    pub ipfs: IpfsConfig,
 }
 
 impl Default for AppConfig {
@@ -503,6 +604,7 @@ impl Default for AppConfig {
             ],
             // Default 50 Mbps uplink assumption until passive estimator refines it
             estimated_uplink_bps: 6_250_000,
+            ipfs: IpfsConfig::default(),
         }
     }
 }

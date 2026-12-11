@@ -63,6 +63,15 @@ pub enum SeederCommand {
     },
     /// Remove a model torrent from active seeding.
     RemoveSeed { model_id: String },
+    /// Register a verified model's zero-copy UnixFS index with the embedded IPFS P2P engine.
+    AddIpfsSeed {
+        model_id: String,
+        root_cid: String,
+        index_path: PathBuf,
+        file_paths: Vec<(String, PathBuf)>,
+    },
+    /// Stop providing a model over the embedded IPFS P2P engine.
+    RemoveIpfsSeed { model_id: String },
     /// Download a model using swarm + BEP-19 web seeds into an authorized staging directory.
     StartDownload {
         request_id: String,
@@ -94,6 +103,18 @@ pub enum SeederEvent {
         active_torrents: Vec<TorrentSwarmMetric>,
         stealth_active: bool,
         udp_disabled: bool,
+        #[serde(default)]
+        ipfs_p2p_active: bool,
+        #[serde(default)]
+        ipfs_peer_id: Option<String>,
+        #[serde(default)]
+        ipfs_listen_addrs: Vec<String>,
+        #[serde(default)]
+        ipfs_uploaded_bytes: u64,
+        #[serde(default)]
+        ipfs_connected_peers: u32,
+        #[serde(default)]
+        ipfs_hosted_cids: Vec<(String, String)>,
     },
     DownloadProgress {
         request_id: String,
@@ -299,6 +320,8 @@ pub struct DaemonModelSnapshot {
     pub infohash_v2: Option<String>,
     pub magnet_uri: Option<String>,
     pub web_seed_url: Option<String>,
+    #[serde(default)]
+    pub ipfs_cid: Option<String>,
 }
 
 /// Pinned-witness-verified endangered OpenFace Tier-0 model or dataset surfaced for rescue seeding.
@@ -350,6 +373,20 @@ pub struct DaemonSnapshot {
     pub active_downloads: Vec<DaemonDownloadJob>,
     #[serde(default)]
     pub endangered_openface: Vec<DaemonEndangeredEntry>,
+    #[serde(default)]
+    pub ipfs_enabled: bool,
+    #[serde(default)]
+    pub ipfs_gateway_endpoint: Option<String>,
+    #[serde(default)]
+    pub ipfs_p2p_active: bool,
+    #[serde(default)]
+    pub ipfs_peer_id: Option<String>,
+    #[serde(default)]
+    pub ipfs_listen_addrs: Vec<String>,
+    #[serde(default)]
+    pub ipfs_uploaded_bytes: u64,
+    #[serde(default)]
+    pub ipfs_connected_peers: u32,
 }
 
 /// Control requests sent from `uncentral-ctl` to a running headless daemon.

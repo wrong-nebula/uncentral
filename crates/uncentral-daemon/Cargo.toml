@@ -20,6 +20,7 @@ uncentral-discovery = { workspace = true }
 uncentral-platform = { workspace = true }
 uncentral-ipc = { workspace = true }
 uncentral-agent = { workspace = true }
+uncentral-ipfs = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

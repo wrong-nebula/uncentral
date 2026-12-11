@@ -16,6 +16,7 @@ use clap::Parser;
 use tracing::{error, info};
 use uncentral_ipc::{IPC_TOKEN_ENV, SeederCommand, SeederEvent, read_frame, write_frame};
 use uncentral_platform::{apply_seeder_process_hardening, verify_self_integrity};
+use uncentral_seeder::ipfs_node::{EmbeddedIpfsNode, is_ipfs_p2p_compiled};
 use uncentral_seeder::native_swarm::NativeSwarmEngine;
 use uncentral_torrent_api::{DownloadSpec, EngineBudget, SeedSpec, TorrentEngine};
 
@@ -34,6 +35,12 @@ struct Args {
     /// Boot directly into fail-closed Stealth mode (no UDP/LSD socket bind, loopback-only listener).
     #[arg(long, default_value_t = false)]
     stealth: bool,
+    /// Enable embedded pure-Rust IPFS libp2p Bitswap + Amino Kademlia DHT node (requires `--features ipfs-p2p`).
+    #[arg(long, default_value_t = false)]
+    ipfs_p2p: bool,
+    /// IPFS libp2p TCP/QUIC listen port (`0` = OS-assigned ephemeral port).
+    #[arg(long, default_value_t = 0)]
+    ipfs_port: u16,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -61,10 +68,24 @@ async fn main() -> Result<()> {
     }
 
     let engine = Arc::new(NativeSwarmEngine::start(args.port, args.stealth).await?);
+    let ipfs_node = if args.ipfs_p2p {
+        if !is_ipfs_p2p_compiled() {
+            info!(
+                "IPFS P2P requested, but uncentral-seeder was built without `--features ipfs-p2p` (HTTP Trustless Gateway remains active in daemon)"
+            );
+        }
+        Some(Arc::new(
+            EmbeddedIpfsNode::start(args.ipfs_port, args.stealth).await?,
+        ))
+    } else {
+        None
+    };
     info!(
         port = engine.listen_port(),
         stealth = args.stealth,
         libtorrent_compiled = uncentral_libtorrent_sys::is_libtorrent_compiled(),
+        ipfs_p2p_compiled = is_ipfs_p2p_compiled(),
+        ipfs_p2p_active = ipfs_node.as_ref().is_some_and(|n| n.metrics().active),
         "seeder engine initialized"
     );
 
@@ -78,7 +99,7 @@ async fn main() -> Result<()> {
 
         // Authenticate with parent control plane
         write_frame(&mut stream, &SeederCommand::Authenticate { token_hex }).await?;
-        run_command_loop(&mut stream, engine).await?;
+        run_command_loop(&mut stream, engine, ipfs_node).await?;
     }
 
     #[cfg(not(unix))]
@@ -86,13 +107,17 @@ async fn main() -> Result<()> {
         let addr = args.socket.to_string_lossy().into_owned();
         let mut stream = tokio::net::TcpStream::connect(&addr).await?;
         write_frame(&mut stream, &SeederCommand::Authenticate { token_hex }).await?;
-        run_command_loop(&mut stream, engine).await?;
+        run_command_loop(&mut stream, engine, ipfs_node).await?;
     }
 
     Ok(())
 }
 
-async fn run_command_loop<S>(stream: &mut S, engine: Arc<NativeSwarmEngine>) -> Result<()>
+async fn run_command_loop<S>(
+    stream: &mut S,
+    engine: Arc<NativeSwarmEngine>,
+    ipfs_node: Option<Arc<EmbeddedIpfsNode>>,
+) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -129,6 +154,9 @@ where
                 .await?;
             }
             SeederCommand::SetNetworkMode { mode } => {
+                if let Some(ref ipfs) = ipfs_node {
+                    ipfs.set_network_mode(&mode);
+                }
                 let resp = match engine.set_network_mode(mode) {
                     Ok(()) => SeederEvent::Ack {
                         detail: String::from("network mode updated"),
@@ -145,6 +173,9 @@ where
                 max_connections,
                 super_seed_rare,
             } => {
+                if let Some(ref ipfs) = ipfs_node {
+                    ipfs.apply_budget(paused, max_upload_bps);
+                }
                 let resp = match engine.apply_budget(EngineBudget {
                     paused,
                     max_upload_bps,
@@ -196,6 +227,40 @@ where
                 };
                 write_frame(stream, &resp).await?;
             }
+            SeederCommand::AddIpfsSeed {
+                model_id,
+                root_cid,
+                index_path,
+                file_paths,
+            } => {
+                let resp = if let Some(ref ipfs) = ipfs_node {
+                    match ipfs.add_seed(model_id, &root_cid, &index_path, file_paths) {
+                        Ok(()) => SeederEvent::Ack {
+                            detail: String::from("ipfs seed added"),
+                        },
+                        Err(e) => SeederEvent::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                } else {
+                    SeederEvent::Ack {
+                        detail: String::from("ipfs-p2p inactive"),
+                    }
+                };
+                write_frame(stream, &resp).await?;
+            }
+            SeederCommand::RemoveIpfsSeed { model_id } => {
+                if let Some(ref ipfs) = ipfs_node {
+                    ipfs.remove_seed(&model_id);
+                }
+                write_frame(
+                    stream,
+                    &SeederEvent::Ack {
+                        detail: String::from("ipfs seed removed"),
+                    },
+                )
+                .await?;
+            }
             SeederCommand::StartDownload {
                 request_id,
                 infohash,
@@ -240,6 +305,7 @@ where
             }
             SeederCommand::QueryMetrics => {
                 let m = engine.metrics();
+                let im = ipfs_node.as_ref().map(|n| n.metrics()).unwrap_or_default();
                 write_frame(
                     stream,
                     &SeederEvent::MetricsSnapshot {
@@ -248,6 +314,12 @@ where
                         active_torrents: m.active_torrents,
                         stealth_active: m.stealth_active,
                         udp_disabled: m.udp_disabled,
+                        ipfs_p2p_active: im.active,
+                        ipfs_peer_id: im.peer_id,
+                        ipfs_listen_addrs: im.listen_addrs,
+                        ipfs_uploaded_bytes: im.uploaded_bytes,
+                        ipfs_connected_peers: im.connected_peers,
+                        ipfs_hosted_cids: im.hosted_cids,
                     },
                 )
                 .await?;

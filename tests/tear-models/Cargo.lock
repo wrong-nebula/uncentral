@@ -2980,6 +2980,7 @@ dependencies = [
  "uncentral-crypto",
  "uncentral-discovery",
  "uncentral-hasher",
+ "uncentral-ipfs",
  "uncentral-license",
  "uncentral-platform",
  "uncentral-points",
@@ -3044,6 +3045,7 @@ dependencies = [
  "uncentral-discovery",
  "uncentral-hasher",
  "uncentral-ipc",
+ "uncentral-ipfs",
  "uncentral-platform",
  "uncentral-points",
  "uncentral-scanner",
@@ -3112,6 +3114,27 @@ dependencies = [
  "tokio",
  "uncentral-core",
  "uncentral-crypto",
+]
+
+[[package]]
+name = "uncentral-ipfs"
+version = "0.1.5"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "futures-util",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uncentral-core",
+ "uncentral-scanner",
+ "uncentral-storage",
+ "url",
 ]
 
 [[package]]
@@ -3194,6 +3217,7 @@ dependencies = [
  "uncentral-discovery",
  "uncentral-hasher",
  "uncentral-ipc",
+ "uncentral-ipfs",
  "uncentral-libtorrent-sys",
  "uncentral-platform",
  "uncentral-torrent-api",

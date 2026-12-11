@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::ipfs_cmd::CliIpfsProfile;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
 use uncentral_core::{SeedingStrength, format_bytes_human};
@@ -52,6 +53,18 @@ pub struct DaemonRunArgs {
     /// OpenFace endangered Tier-0 models and datasets in the background.
     #[arg(long)]
     pub rescue_budget_gb: Option<u64>,
+    /// Enable self-contained IPFS hosting (zero-copy HTTP Trustless Gateway + optional libp2p Bitswap/DHT).
+    #[arg(long)]
+    pub ipfs: bool,
+    /// IPFS libp2p TCP/QUIC listen port when `uncentral-seeder` is built with `--features ipfs-p2p` (`0` = ephemeral).
+    #[arg(long)]
+    pub ipfs_p2p_port: Option<u16>,
+    /// Bind address for the embedded zero-copy HTTP Trustless IPFS Gateway (default `127.0.0.1:8089` when `--ipfs` is set).
+    #[arg(long)]
+    pub ipfs_gateway_bind: Option<String>,
+    /// UnixFS chunking profile (`auto`: 1 MiB >10 GiB / 256 KiB otherwise, `compat`, or `fast`).
+    #[arg(long, value_enum)]
+    pub ipfs_profile: Option<CliIpfsProfile>,
 }
 
 impl DaemonRunArgs {
@@ -67,6 +80,12 @@ impl DaemonRunArgs {
             enable_control_ipc: true,
             disable_seeder: self.no_seeder,
             rescue_budget_gb: self.rescue_budget_gb,
+            enable_ipfs: self.ipfs
+                || self.ipfs_gateway_bind.is_some()
+                || self.ipfs_p2p_port.is_some(),
+            ipfs_p2p_port: self.ipfs_p2p_port,
+            ipfs_gateway_bind: self.ipfs_gateway_bind,
+            ipfs_chunk_profile: self.ipfs_profile.map(Into::into),
         }
     }
 }
@@ -237,6 +256,23 @@ async fn start_detached_daemon(
     }
     if let Some(budget_gb) = args.rescue_budget_gb {
         cmd.arg("--rescue-budget-gb").arg(budget_gb.to_string());
+    }
+    if args.ipfs {
+        cmd.arg("--ipfs");
+    }
+    if let Some(p) = args.ipfs_p2p_port {
+        cmd.arg("--ipfs-p2p-port").arg(p.to_string());
+    }
+    if let Some(ref bind) = args.ipfs_gateway_bind {
+        cmd.arg("--ipfs-gateway-bind").arg(bind);
+    }
+    if let Some(prof) = args.ipfs_profile {
+        let p_str = match prof {
+            CliIpfsProfile::Auto => "auto",
+            CliIpfsProfile::Compat => "compat",
+            CliIpfsProfile::Fast => "fast",
+        };
+        cmd.arg("--ipfs-profile").arg(p_str);
     }
 
     cmd.stdin(Stdio::null())
@@ -486,6 +522,19 @@ pub fn print_live_status(snap: &DaemonSnapshot) {
     if let Some(ref ep) = snap.mirror_endpoint {
         println!("  HF Mirror:       {ep}");
     }
+    if snap.ipfs_enabled {
+        if let Some(ref gw) = snap.ipfs_gateway_endpoint {
+            println!("  IPFS Gateway:    {gw}");
+        }
+        if snap.ipfs_p2p_active {
+            println!(
+                "  IPFS P2P Node:   peer {} ({} connected, {} uploaded)",
+                snap.ipfs_peer_id.as_deref().unwrap_or("…"),
+                snap.ipfs_connected_peers,
+                format_bytes_human(snap.ipfs_uploaded_bytes)
+            );
+        }
+    }
     println!("  Anonymous ID:    {}", snap.identity_fingerprint);
     println!(
         "  Sharing:         {} (Strength: {})",
@@ -627,6 +676,9 @@ pub async fn handle_models_command(
                 );
                 if let Some(ref mag) = m.magnet_uri {
                     println!("                magnet={mag}");
+                }
+                if let Some(ref cid) = m.ipfs_cid {
+                    println!("                ipfs=ipfs://{cid}");
                 }
             }
         }

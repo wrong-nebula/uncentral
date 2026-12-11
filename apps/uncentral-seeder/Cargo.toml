@@ -11,16 +11,20 @@ workspace = true
 [features]
 default = []
 libtorrent = ["uncentral-libtorrent-sys/libtorrent"]
+ipfs-p2p = ["dep:libp2p", "dep:async-trait"]
 
 [dependencies]
 uncentral-core = { workspace = true }
 uncentral-crypto = { workspace = true }
 uncentral-discovery = { workspace = true }
 uncentral-hasher = { workspace = true }
+uncentral-ipfs = { workspace = true }
 uncentral-ipc = { workspace = true }
 uncentral-platform = { workspace = true }
 uncentral-torrent-api = { workspace = true }
 uncentral-libtorrent-sys = { workspace = true }
+libp2p = { version = "0.54", optional = true, features = ["tokio", "tcp", "quic", "noise", "yamux", "kad", "identify", "ping", "request-response", "macros", "dns", "ed25519"] }
+async-trait = { version = "0.1", optional = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }

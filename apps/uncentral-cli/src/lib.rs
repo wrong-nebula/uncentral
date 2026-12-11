@@ -2,6 +2,7 @@
 //! harness installer for Uncentral (Pi, OMP, Hermes, Claude Code, Cursor, Antigravity).
 
 mod daemon_cmd;
+mod ipfs_cmd;
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -10,6 +11,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use daemon_cmd::{DaemonAction, DaemonRunArgs, QueueDownloadArgs};
+use ipfs_cmd::IpfsAction;
 use uncentral_agent::hf_mirror::{LocalHfMirror, MirrorConfig};
 use uncentral_agent::install::{
     AgentHarness, InstallOptions, detect_installed_harnesses, install_for_harnesses,
@@ -191,6 +193,11 @@ enum Commands {
         #[arg(long)]
         plain: bool,
     },
+    /// Self-contained IPFS hosting, CIDv1 computation, Trustless Gateway fetching, and PSA v1 provider pinning.
+    Ipfs {
+        #[command(subcommand)]
+        action: IpfsAction,
+    },
     /// Detect all local open-weight models across HF, Ollama, LM Studio, MLX, and ~/models.
     Scan {
         /// Also hash files incrementally, verify official SHA-256 digests, and compute hybrid v2/v1 infohashes.
@@ -233,6 +240,12 @@ enum Commands {
         /// Optional magnet URI to fetch directly from BitTorrent swarm peers with zero HF contact.
         #[arg(long)]
         magnet: Option<String>,
+        /// Optional IPFS CIDv1/CIDv0 to fetch directly via Trustless Gateways with zero HF contact.
+        #[arg(long)]
+        cid: Option<String>,
+        /// Optional explicit IPFS trustless gateway URL (repeatable).
+        #[arg(long)]
+        ipfs_gateway: Vec<String>,
         /// Optional explicit swarm peer address (`ip:port`), repeatable.
         #[arg(long)]
         peer: Vec<String>,
@@ -333,6 +346,9 @@ enum Commands {
         /// Torrent layout profile (`auto`, `compat`, or `fast`).
         #[arg(long, value_enum, default_value_t = CliProfile::Auto)]
         profile: CliProfile,
+        /// Also compute deterministic IPFS UnixFS CIDv1 and advertise it in Nostr NIP-94.
+        #[arg(long)]
+        ipfs: bool,
     },
     /// Query decentralized Nostr relays for signed NIP-94 (kind 1063) open-weight model listings.
     Catalog {
@@ -507,7 +523,10 @@ where
         .thread_name("uncentral-ctl")
         .build()
         .context("building CLI Tokio runtime")?;
-    rt.block_on(run_async_command(cli))
+    let res = rt.block_on(run_async_command(cli));
+    // Do not block process exit indefinitely if a read-only background hashing task is mid-file.
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    res
 }
 
 async fn run_async_command(cli: Cli) -> Result<()> {
@@ -577,6 +596,9 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                     );
                 }
             }
+        }
+        Commands::Ipfs { action } => {
+            ipfs_cmd::handle_ipfs_command(action, &paths, &store, cli.json).await?;
         }
         Commands::Mcp => {
             serve_stdio(&paths, &store, &mut identity).await?;
@@ -715,6 +737,8 @@ async fn run_async_command(cli: Cli) -> Result<()> {
             profile,
             dataset,
             magnet,
+            cid,
+            ipfs_gateway,
             peer,
             plan_only,
         } => {
@@ -728,6 +752,8 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                     profile: profile.into(),
                     dataset,
                     magnet,
+                    ipfs_cid: cid,
+                    ipfs_gateways: ipfs_gateway,
                     peers: peer,
                     extra_dirs: Vec::new(),
                 }),
@@ -1228,6 +1254,7 @@ async fn run_async_command(cli: Cli) -> Result<()> {
             out_torrent,
             broadcast,
             profile,
+            ipfs,
         } => {
             let config = store.load_config()?;
             let explicit_profile = match profile {
@@ -1245,6 +1272,8 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                     out_torrent,
                     broadcast_nostr: broadcast,
                     profile: explicit_profile,
+                    include_ipfs: ipfs,
+                    ipfs_chunk_profile: None,
                 },
                 &config,
             )
@@ -1262,6 +1291,9 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                 );
                 println!("  Infohash: {}", receipt.infohash_canonical);
                 println!("  Magnet:   {}", receipt.magnet_uri);
+                if let Some(ref cid) = receipt.ipfs_cid {
+                    println!("  IPFS CID: ipfs://{cid}");
+                }
                 if let Some(ref tp) = receipt.torrent_path {
                     println!("  Torrent:  {tp}");
                 }

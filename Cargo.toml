@@ -18,6 +18,7 @@ members = [
     "crates/uncentral-updater",
     "crates/uncentral-agent",
     "crates/uncentral-daemon",
+    "crates/uncentral-ipfs",
     "apps/uncentral-seeder",
     "apps/uncentral-tray",
     "apps/uncentral-cli",
@@ -40,6 +41,7 @@ default-members = [
     "crates/uncentral-updater",
     "crates/uncentral-agent",
     "crates/uncentral-daemon",
+    "crates/uncentral-ipfs",
     "apps/uncentral-seeder",
     "apps/uncentral-cli",
 ]
@@ -89,6 +91,7 @@ uncentral-libtorrent-sys = { path = "crates/uncentral-libtorrent-sys" }
 uncentral-updater = { path = "crates/uncentral-updater" }
 uncentral-agent = { path = "crates/uncentral-agent" }
 uncentral-daemon = { path = "crates/uncentral-daemon" }
+uncentral-ipfs = { path = "crates/uncentral-ipfs" }
 
 # Async & networking
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "io-std", "process", "signal", "fs"] }
