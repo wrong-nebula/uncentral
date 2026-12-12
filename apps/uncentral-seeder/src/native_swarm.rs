@@ -20,7 +20,7 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
 use uncentral_core::{HybridInfoHash, NetworkMode};
 use uncentral_crypto::ct_eq_32;
@@ -60,6 +60,7 @@ struct ActiveSeed {
     total_length: u64,
     slices: Vec<MappedSlice>,
     info_bytes: Vec<u8>,
+    trackers: Vec<String>,
     super_seeding: bool,
     revoked: AtomicBool,
     uploaded_bytes: AtomicU64,
@@ -140,6 +141,7 @@ struct SharedState {
     stealth_active: AtomicBool,
     udp_disabled: AtomicBool,
     peer_id: Mutex<[u8; 20]>,
+    seed_notify: Arc<Notify>,
 }
 
 /// Pure-Rust production BitTorrent engine suitable for zero-C++-dependency builds.
@@ -194,6 +196,7 @@ impl NativeSwarmEngine {
             stealth_active: AtomicBool::new(initial_stealth),
             udp_disabled: AtomicBool::new(initial_stealth),
             peer_id: Mutex::new(peer_id),
+            seed_notify: Arc::new(Notify::new()),
         });
 
         let (udp_control_tx, udp_control_rx) = watch::channel(!initial_stealth);
@@ -446,6 +449,7 @@ impl TorrentEngine for NativeSwarmEngine {
         let piece_length = extract_piece_length(&spec.torrent_bytes).unwrap_or(4 * 1024 * 1024);
         let info_bytes =
             uncentral_hasher::extract_raw_info_bytes(&spec.torrent_bytes).unwrap_or_default();
+        let trackers = uncentral_hasher::extract_tracker_urls(&spec.torrent_bytes);
         let (slices, total_length) = build_aligned_slices(&spec.torrent_bytes, &spec.file_paths)?;
 
         let seed = Arc::new(ActiveSeed {
@@ -455,6 +459,7 @@ impl TorrentEngine for NativeSwarmEngine {
             total_length,
             slices,
             info_bytes,
+            trackers,
             super_seeding: spec.super_seeding,
             revoked: AtomicBool::new(false),
             uploaded_bytes: AtomicU64::new(0),
@@ -493,6 +498,9 @@ impl TorrentEngine for NativeSwarmEngine {
         if let Some(v2) = spec.infohash.v2 {
             by_wire.insert(*v2.truncated_v1_compat().as_bytes(), Arc::clone(&seed));
         }
+        drop(by_wire);
+        drop(by_model);
+        self.state.seed_notify.notify_one();
         Ok(())
     }
 
@@ -1044,13 +1052,18 @@ async fn run_lsd_beacon_loop(
 }
 
 /// WAN survivability loop: establishes NAT-PMP/UPnP TCP port forwarding and announces active
-/// infohashes to Mainline DHT (BEP-5 `announce_peer`). Strictly disabled (0 sockets) in Stealth.
+/// infohashes to Mainline DHT (BEP-5 `announce_peer`) plus embedded public trackers (BEP-15 UDP /
+/// BEP-3 HTTP). Strictly disabled (0 sockets / 0 tracker requests) in Stealth.
 async fn run_wan_dht_and_nat_loop(
     state: Arc<SharedState>,
     listen_port: u16,
     mut udp_rx: watch::Receiver<bool>,
 ) {
+    const REANNOUNCE_INTERVAL: Duration = Duration::from_secs(900);
     let mut active_mapping: Option<uncentral_discovery::nat::NatMapping> = None;
+    let mut last_nat_refresh: Option<Instant> = None;
+    let mut last_announced: HashMap<(String, String), Instant> = HashMap::new();
+    let seed_notify = Arc::clone(&state.seed_notify);
 
     // Brief startup grace so fast local tests and instant shutdowns never touch WAN routers
     tokio::select! {
@@ -1068,6 +1081,8 @@ async fn run_wan_dht_and_nat_loop(
             if let Some(m) = active_mapping.take() {
                 uncentral_discovery::nat::unmap_tcp_port(&m).await;
             }
+            last_nat_refresh = None;
+            last_announced.clear();
             if udp_rx.changed().await.is_err() {
                 break;
             }
@@ -1086,30 +1101,53 @@ async fn run_wan_dht_and_nat_loop(
             .clone();
 
         if !paused && !mode.is_stealth() {
-            // Refresh NAT-PMP / UPnP TCP mapping (30-minute lease)
-            if let Some(mapped) =
-                uncentral_discovery::nat::map_tcp_port(listen_port, 1800, &mode).await
-            {
-                active_mapping = Some(mapped);
+            let now = Instant::now();
+            // Refresh NAT-PMP / UPnP TCP mapping at most every 15 minutes (30-minute lease)
+            if last_nat_refresh.is_none_or(|t| now.duration_since(t) >= REANNOUNCE_INTERVAL) {
+                if let Some(mapped) =
+                    uncentral_discovery::nat::map_tcp_port(listen_port, 1800, &mode).await
+                {
+                    active_mapping = Some(mapped);
+                }
+                last_nat_refresh = Some(now);
             }
             let announce_port = active_mapping
                 .as_ref()
                 .map_or(listen_port, |m| m.external_port);
+            let peer_id = *state
+                .peer_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            // Announce every active torrent infohash to Mainline DHT (BEP-5)
-            let active_hashes: Vec<HybridInfoHash> = {
+            // Snapshot active seeds and drop stale announce entries for removed/replaced models
+            let active_seeds: Vec<Arc<ActiveSeed>> = {
                 let map = state
                     .seeds_by_model_id
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.values().map(|s| s.infohash).collect()
+                map.values().cloned().collect()
             };
-            for ih in active_hashes {
+            last_announced.retain(|(mid, ih_id), _| {
+                active_seeds
+                    .iter()
+                    .any(|s| s.model_id == *mid && s.infohash.canonical_id() == *ih_id)
+            });
+
+            for seed in active_seeds {
                 if !*udp_rx.borrow() {
                     break;
                 }
+                let key = (seed.model_id.clone(), seed.infohash.canonical_id());
+                let prev = last_announced.get(&key).copied();
+                if prev.is_some_and(|t| t.elapsed() < REANNOUNCE_INTERVAL) {
+                    continue;
+                }
+                let first_announce = prev.is_none();
+                last_announced.insert(key, Instant::now());
+
+                // 1. Announce on Mainline DHT (BEP-5)
                 let count = uncentral_discovery::p2p::announce_peer_dht(
-                    ih,
+                    seed.infohash,
                     announce_port,
                     &mode,
                     Duration::from_secs(5),
@@ -1117,17 +1155,57 @@ async fn run_wan_dht_and_nat_loop(
                 .await;
                 if count > 0 {
                     debug!(
-                        infohash = %ih.canonical_id(),
+                        infohash = %seed.infohash.canonical_id(),
                         nodes = count,
                         port = announce_port,
                         "announced seed on Mainline DHT"
                     );
                 }
+
+                // 2. Announce to embedded public trackers (BEP-15 UDP / BEP-3 HTTP)
+                let uploaded = seed.uploaded_bytes.load(Ordering::Relaxed);
+                for tracker_url in &seed.trackers {
+                    if !*udp_rx.borrow() {
+                        break;
+                    }
+                    if let Some(res) = uncentral_discovery::p2p::announce_peer_tracker(
+                        tracker_url,
+                        seed.infohash,
+                        &peer_id,
+                        announce_port,
+                        uploaded,
+                        first_announce,
+                        &mode,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        if res.seeders > 0 {
+                            seed.estimated_seeders
+                                .store(u64::from(res.seeders), Ordering::Relaxed);
+                        }
+                        info!(
+                            model = %seed.model_id,
+                            tracker = %tracker_url,
+                            seeders = res.seeders,
+                            leechers = res.leechers,
+                            port = announce_port,
+                            "announced seed on tracker"
+                        );
+                        // Once the primary UDP/HTTP tracker confirms registration, no need to
+                        // hammer backup tiers for the same infohash in the same cycle.
+                        break;
+                    }
+                }
             }
         }
 
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(900)) => {}
+            () = tokio::time::sleep(REANNOUNCE_INTERVAL) => {}
+            () = seed_notify.notified() => {
+                // Brief coalesce so batch startup additions announce together cleanly.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
             res = udp_rx.changed() => {
                 if res.is_err() {
                     if let Some(m) = active_mapping.take() {

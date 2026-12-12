@@ -733,6 +733,224 @@ pub fn matches_existing_torrent(model: &DetectedModel, remote_torrent_bytes: &[u
     remote_total == Some(model.total_bytes)
 }
 
+/// Extracts unique tracker URLs from a `.torrent` file's `announce` and `announce-list` fields,
+/// preserving tier order.
+pub fn extract_tracker_urls(torrent_bytes: &[u8]) -> Vec<String> {
+    let Ok(root) = BencodeValue::decode(torrent_bytes) else {
+        return Vec::new();
+    };
+    let Some(dict) = root.as_dict() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push_unique = |raw: &[u8]| {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    };
+    if let Some(announce) = dict.get(b"announce".as_slice()).and_then(BencodeValue::as_bytes) {
+        push_unique(announce);
+    }
+    if let Some(tiers) = dict
+        .get(b"announce-list".as_slice())
+        .and_then(BencodeValue::as_list)
+    {
+        for tier in tiers {
+            if let Some(urls) = tier.as_list() {
+                for entry in urls {
+                    if let Some(bytes) = entry.as_bytes() {
+                        push_unique(bytes);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Loads a previously adopted & verified external `.torrent` (such as an official Pirate Face
+/// listing) from `store` if the model's content fingerprint is unchanged.
+pub fn load_cached_adopted_torrent(
+    model: &DetectedModel,
+    store: &EncryptedStore,
+) -> Option<SynthesizedTorrent> {
+    let cache_id = format!("{}@pirateface-adopted", model.id);
+    let fingerprint = format!("pirateface-adopted:{}", model_content_fingerprint(model));
+    let cached = store.get_cached_torrent(&cache_id, &fingerprint).ok()??;
+    let infohash = parse_torrent_infohashes(&cached.torrent_bytes).ok()?;
+    let root = BencodeValue::decode(&cached.torrent_bytes).ok()?;
+    let piece_length = root
+        .as_dict()?
+        .get(b"info".as_slice())?
+        .as_dict()?
+        .get(b"piece length".as_slice())?
+        .as_int()
+        .filter(|&n| n > 0)? as u64;
+    let magnet_uri = build_magnet_uri(infohash, &model.display_name, model.web_seed_url.as_deref());
+    Some(SynthesizedTorrent {
+        infohash,
+        piece_length,
+        profile: TorrentProfile::PirateFaceCompat,
+        torrent_bytes: cached.torrent_bytes,
+        magnet_uri,
+    })
+}
+
+/// Verifies and adopts an external `.torrent` (e.g. from Pirate Face) so Uncentral joins the
+/// exact upstream swarm even when the publisher used different `info.name` or dotfile rules
+/// (such as `org__repo`, repo basename, `.gitattributes`, or v1-only torrents).
+///
+/// Fails closed (`None`) unless:
+/// 1. The `.torrent` decodes cleanly with a positive `piece length` and valid v1 and/or v2 hash.
+/// 2. If `expected_infohash` is provided, every present hash component matches.
+/// 3. Every non-pad file in the `.torrent` has a clean relative path (no `..`, no empty/absolute
+///    segments), exists in `model.files` with exact matching `size_bytes`, and (when
+///    `expected_file_sha256s` is non-empty) matches the locally computed & verified SHA-256.
+/// 4. For v1 torrents, `info.pieces` length matches the exact piece count implied by the files.
+pub fn adopt_verified_external_torrent<S: std::hash::BuildHasher>(
+    model: &DetectedModel,
+    remote_torrent_bytes: &[u8],
+    expected_infohash: Option<HybridInfoHash>,
+    expected_file_sha256s: &HashMap<String, String, S>,
+    store: Option<&EncryptedStore>,
+) -> Option<SynthesizedTorrent> {
+    let root = BencodeValue::decode(remote_torrent_bytes).ok()?;
+    let info = root
+        .as_dict()?
+        .get(b"info".as_slice())?
+        .as_dict()?;
+    let piece_length_i64 = info
+        .get(b"piece length".as_slice())?
+        .as_int()
+        .filter(|&n| n > 0)?;
+    let piece_length = piece_length_i64 as u64;
+    let infohash = parse_torrent_infohashes(remote_torrent_bytes).ok()?;
+    if infohash.v1.is_none() && infohash.v2.is_none() {
+        return None;
+    }
+
+    if let Some(exp) = expected_infohash {
+        if let Some(exp_v1) = exp.v1
+            && infohash.v1 != Some(exp_v1)
+        {
+            return None;
+        }
+        if let Some(exp_v2) = exp.v2
+            && infohash.v2 != Some(exp_v2)
+        {
+            return None;
+        }
+    }
+
+    let by_rel: HashMap<&str, &ModelFile> = model
+        .files
+        .iter()
+        .map(|f| (f.relative_path.as_str(), f))
+        .collect();
+
+    let mut torrent_files: Vec<(String, u64)> = Vec::new();
+    let mut total_wire_len: u64 = 0;
+
+    if let Some(files_list) = info.get(b"files".as_slice()).and_then(BencodeValue::as_list) {
+        for item in files_list {
+            let fdict = item.as_dict()?;
+            let len = fdict
+                .get(b"length".as_slice())?
+                .as_int()
+                .filter(|&n| n >= 0)? as u64;
+            let path_elems = fdict
+                .get(b"path".as_slice())?
+                .as_list()?;
+            if path_elems.is_empty() {
+                return None;
+            }
+            let mut parts = Vec::with_capacity(path_elems.len());
+            for elem in path_elems {
+                let s = std::str::from_utf8(elem.as_bytes()?).ok()?;
+                if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') {
+                    return None;
+                }
+                parts.push(s);
+            }
+            let rel = parts.join("/");
+            let is_pad = fdict
+                .get(b"attr".as_slice())
+                .and_then(BencodeValue::as_bytes)
+                .is_some_and(|a| a.contains(&b'p'))
+                || rel.starts_with(".pad/");
+            total_wire_len = total_wire_len.checked_add(len)?;
+            if !is_pad {
+                torrent_files.push((rel, len));
+            }
+        }
+    } else if let Some(len) = info
+        .get(b"length".as_slice())
+        .and_then(BencodeValue::as_int)
+        .filter(|&n| n >= 0)
+    {
+        let name = std::str::from_utf8(info.get(b"name".as_slice())?.as_bytes()?).ok()?;
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\')
+        {
+            return None;
+        }
+        let len = len as u64;
+        total_wire_len = len;
+        torrent_files.push((name.to_owned(), len));
+    } else {
+        return None;
+    }
+
+    if torrent_files.is_empty() {
+        return None;
+    }
+
+    if let Some(pieces) = info.get(b"pieces".as_slice()).and_then(BencodeValue::as_bytes) {
+        let expected_pieces = total_wire_len.div_ceil(piece_length);
+        if pieces.len() as u64 != expected_pieces.checked_mul(20)? {
+            return None;
+        }
+    }
+
+    for (rel, len) in &torrent_files {
+        let local = by_rel.get(rel.as_str())?;
+        if local.size_bytes != *len {
+            return None;
+        }
+        if !expected_file_sha256s.is_empty() {
+            let expected_sha = expected_file_sha256s.get(rel)?;
+            let actual_sha = local.computed_sha256.as_deref()?;
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                return None;
+            }
+        }
+    }
+
+    if let Some(st) = store {
+        let cache_id = format!("{}@pirateface-adopted", model.id);
+        let fingerprint = format!("pirateface-adopted:{}", model_content_fingerprint(model));
+        let rec = CachedTorrentRecord {
+            model_id: cache_id,
+            content_fingerprint: fingerprint,
+            infohash_v1: infohash.v1.map(|h| h.to_hex()),
+            infohash_v2: infohash.v2.map(|h| h.to_hex()),
+            torrent_bytes: remote_torrent_bytes.to_vec(),
+        };
+        let _ = st.upsert_cached_torrent(&rec);
+    }
+
+    let magnet_uri = build_magnet_uri(infohash, &model.display_name, model.web_seed_url.as_deref());
+    Some(SynthesizedTorrent {
+        infohash,
+        piece_length,
+        profile: TorrentProfile::PirateFaceCompat,
+        torrent_bytes: remote_torrent_bytes.to_vec(),
+        magnet_uri,
+    })
+}
+
 /// Builds a standards-compliant hybrid magnet URI with optional BEP-19 `ws=` web seed.
 pub fn build_magnet_uri(
     infohash: HybridInfoHash,
@@ -1395,5 +1613,188 @@ mod tests {
                 expected_fast
             );
         }
+    }
+
+    #[test]
+    fn adopts_verified_external_pirateface_torrent_and_extracts_trackers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gitattr = b"*.safetensors filter=lfs\n";
+        let weights = b"verified-model-weights-payload";
+        let extra = b"extra-untracked-local-note";
+
+        let p_gitattr = tmp.path().join(".gitattributes");
+        let p_weights = tmp.path().join("model.safetensors");
+        let p_extra = tmp.path().join("notes.txt");
+        std::fs::write(&p_gitattr, gitattr).unwrap();
+        std::fs::write(&p_weights, weights).unwrap();
+        std::fs::write(&p_extra, extra).unwrap();
+
+        let sha_gitattr = hex::encode(Sha256::digest(gitattr));
+        let sha_weights = hex::encode(Sha256::digest(weights));
+
+        // Build an external Pirate Face-style torrent whose `info.name` is the repo basename
+        // (not `org--repo`), includes `.gitattributes`, omits `notes.txt`, and embeds trackers.
+        let piece_len: i64 = 262_144;
+        let pad1 = piece_len - gitattr.len() as i64;
+        let pad2 = piece_len - weights.len() as i64;
+        let mut p1_buf = vec![0u8; piece_len as usize];
+        p1_buf[..gitattr.len()].copy_from_slice(gitattr);
+        let mut p2_buf = vec![0u8; piece_len as usize];
+        p2_buf[..weights.len()].copy_from_slice(weights);
+        let mut pieces = Vec::new();
+        pieces.extend_from_slice(&Sha1::digest(&p1_buf));
+        pieces.extend_from_slice(&Sha1::digest(&p2_buf));
+
+        let mut f1 = BTreeMap::new();
+        f1.insert(b"length".to_vec(), BencodeValue::Int(gitattr.len() as i64));
+        f1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::str(".gitattributes")]),
+        );
+        let mut pad_entry_a = BTreeMap::new();
+        pad_entry_a.insert(b"attr".to_vec(), BencodeValue::str("p"));
+        pad_entry_a.insert(b"length".to_vec(), BencodeValue::Int(pad1));
+        pad_entry_a.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::str(".pad"),
+                BencodeValue::str(format!("1-{pad1}")),
+            ]),
+        );
+        let mut f2 = BTreeMap::new();
+        f2.insert(b"length".to_vec(), BencodeValue::Int(weights.len() as i64));
+        f2.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::str("model.safetensors")]),
+        );
+        let mut pad_entry_b = BTreeMap::new();
+        pad_entry_b.insert(b"attr".to_vec(), BencodeValue::str("p"));
+        pad_entry_b.insert(b"length".to_vec(), BencodeValue::Int(pad2));
+        pad_entry_b.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::str(".pad"),
+                BencodeValue::str(format!("2-{pad2}")),
+            ]),
+        );
+
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Dict(f1),
+                BencodeValue::Dict(pad_entry_a),
+                BencodeValue::Dict(f2),
+                BencodeValue::Dict(pad_entry_b),
+            ]),
+        );
+        info.insert(b"name".to_vec(), BencodeValue::str("DemoModel"));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::str("udp://tracker.pirateface.co:6969/announce"),
+        );
+        root.insert(
+            b"announce-list".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::List(vec![BencodeValue::str(
+                    "udp://tracker.pirateface.co:6969/announce",
+                )]),
+                BencodeValue::List(vec![BencodeValue::str(
+                    "http://tracker.pirateface.co:6969/announce",
+                )]),
+            ]),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let torrent_bytes = BencodeValue::Dict(root).encode();
+        let expected_ih = parse_torrent_infohashes(&torrent_bytes).unwrap();
+
+        let trackers = extract_tracker_urls(&torrent_bytes);
+        assert_eq!(
+            trackers,
+            vec![
+                "udp://tracker.pirateface.co:6969/announce",
+                "http://tracker.pirateface.co:6969/announce"
+            ]
+        );
+
+        let model = DetectedModel {
+            id: String::from("hf:org/DemoModel@rev1"),
+            display_name: String::from("org/DemoModel"),
+            hf_repo_id: Some(String::from("org/DemoModel")),
+            hf_revision: Some(String::from("rev1")),
+            architecture: None,
+            ecosystem: ModelEcosystem::HuggingFace,
+            root_path: tmp.path().to_path_buf(),
+            files: vec![
+                ModelFile {
+                    relative_path: String::from(".gitattributes"),
+                    disk_path: p_gitattr,
+                    size_bytes: gitattr.len() as u64,
+                    mtime_ns: 1,
+                    official_sha256: Some(sha_gitattr.clone()),
+                    blake3_hex: Some(String::from("b1")),
+                    computed_sha256: Some(sha_gitattr.clone()),
+                },
+                ModelFile {
+                    relative_path: String::from("model.safetensors"),
+                    disk_path: p_weights,
+                    size_bytes: weights.len() as u64,
+                    mtime_ns: 1,
+                    official_sha256: Some(sha_weights.clone()),
+                    blake3_hex: Some(String::from("b2")),
+                    computed_sha256: Some(sha_weights.clone()),
+                },
+                ModelFile {
+                    relative_path: String::from("notes.txt"),
+                    disk_path: p_extra,
+                    size_bytes: extra.len() as u64,
+                    mtime_ns: 1,
+                    official_sha256: None,
+                    blake3_hex: Some(String::from("b3")),
+                    computed_sha256: None,
+                },
+            ],
+            total_bytes: (gitattr.len() + weights.len() + extra.len()) as u64,
+            license: LicensePolicy::AutoSeedPermissive {
+                spdx_id: String::from("MIT"),
+            },
+            verification: VerificationStatus::VerifiedOfficial { verified_files: 2 },
+            infohash: None,
+            web_seed_url: None,
+            seeding_enabled: true,
+        };
+
+        let mut pf_map = HashMap::new();
+        pf_map.insert(String::from(".gitattributes"), sha_gitattr);
+        pf_map.insert(String::from("model.safetensors"), sha_weights);
+
+        let adopted = adopt_verified_external_torrent(
+            &model,
+            &torrent_bytes,
+            Some(expected_ih),
+            &pf_map,
+            None,
+        )
+        .expect("verified external torrent should be adopted");
+        assert_eq!(adopted.infohash, expected_ih);
+        assert_eq!(adopted.torrent_bytes, torrent_bytes);
+
+        // Must fail closed if a file SHA-256 disagrees
+        let mut bad_map = pf_map.clone();
+        bad_map.insert(String::from("model.safetensors"), "0".repeat(64));
+        assert!(
+            adopt_verified_external_torrent(
+                &model,
+                &torrent_bytes,
+                Some(expected_ih),
+                &bad_map,
+                None,
+            )
+            .is_none()
+        );
     }
 }
