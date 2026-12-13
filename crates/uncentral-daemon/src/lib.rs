@@ -32,12 +32,16 @@ use uncentral_crypto::{LocalIdentity, generate_session_token};
 use uncentral_discovery::openface::{
     OpenFaceListing, fetch_openface_endangered, select_rescue_candidates,
 };
+use uncentral_discovery::pirateface::{
+    PirateFaceListing, fetch_pirateface_torrent, lookup_pirateface_listing,
+};
 use uncentral_discovery::{
     LanCatalogBeacon, build_anonymous_nip94_model_event_with_ipfs, publish_to_relay,
 };
 use uncentral_hasher::{
-    SynthesizedTorrent, apply_official_sha256_map, fetch_hf_official_sha256_map_for_kind,
-    hash_and_verify_model, synthesize_hybrid_torrent,
+    SynthesizedTorrent, adopt_verified_external_torrent, apply_official_sha256_map,
+    fetch_hf_official_sha256_map_for_kind, hash_and_verify_model, load_cached_adopted_torrent,
+    synthesize_hybrid_torrent,
 };
 use uncentral_ipc::{
     DaemonDownloadJob, DaemonEndangeredEntry, DaemonModelSnapshot, DaemonRequest, DaemonResponse,
@@ -1348,6 +1352,7 @@ pub async fn run_control_plane(
                                             paths.db_path.clone(),
                                             paths.cache_dir.clone(),
                                             master_key.clone(),
+                                            config.network_mode.clone(),
                                             config.ipfs.enabled,
                                             config.ipfs.chunk_profile,
                                             index_tx.clone(),
@@ -1388,6 +1393,7 @@ pub async fn run_control_plane(
                                             paths.db_path.clone(),
                                             paths.cache_dir.clone(),
                                             master_key.clone(),
+                                            config.network_mode.clone(),
                                             config.ipfs.enabled,
                                             config.ipfs.chunk_profile,
                                             index_tx.clone(),
@@ -2249,6 +2255,7 @@ fn reseed_enabled_models(
                 db_path.to_path_buf(),
                 cache_dir.to_path_buf(),
                 master_key.clone(),
+                config.network_mode.clone(),
                 config.ipfs.enabled,
                 config.ipfs.chunk_profile,
                 tx.clone(),
@@ -2257,46 +2264,176 @@ fn reseed_enabled_models(
     }
 }
 
-fn spawn_single_model_index(
+struct PirateFaceAdoptionCandidate {
+    listing: PirateFaceListing,
+    file_sha256s: HashMap<String, String>,
+}
+
+async fn lookup_matching_pirateface_candidate(
+    model: &mut DetectedModel,
+    network_mode: &NetworkMode,
+) -> Option<PirateFaceAdoptionCandidate> {
+    if model.is_dataset() || !matches!(model.ecosystem, ModelEcosystem::HuggingFace) {
+        return None;
+    }
+    let repo = model.hf_repo_id.as_deref()?;
+    let rev = model.hf_revision.as_deref()?;
+    let listing = lookup_pirateface_listing(repo, network_mode)
+        .await
+        .ok()
+        .flatten()?;
+    if listing.revision.as_deref() != Some(rev)
+        || listing
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("rejected"))
+    {
+        return None;
+    }
+    let file_sha256s: HashMap<String, String> = listing
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), f.sha256.clone()))
+        .collect();
+    if !file_sha256s.is_empty() {
+        apply_official_sha256_map(model, &file_sha256s);
+    }
+    Some(PirateFaceAdoptionCandidate {
+        listing,
+        file_sha256s,
+    })
+}
+
+async fn resolve_model_torrent_and_ipfs(
     mut model: DetectedModel,
+    store_opt: Option<EncryptedStore>,
+    indices_dir: PathBuf,
+    network_mode: &NetworkMode,
+    ipfs_enabled: bool,
+    ipfs_profile: IpfsChunkProfile,
+) -> (
+    Option<EncryptedStore>,
+    Option<(
+        DetectedModel,
+        Option<SynthesizedTorrent>,
+        Option<(Arc<UnixFsIndex>, PathBuf)>,
+    )>,
+) {
+    if let (Some(repo), Some(rev)) = (model.hf_repo_id.as_deref(), model.hf_revision.as_deref()) {
+        let map =
+            fetch_hf_official_sha256_map_for_kind(repo, rev, model.is_dataset(), network_mode)
+                .await;
+        apply_official_sha256_map(&mut model, &map);
+    }
+    let pf_candidate = lookup_matching_pirateface_candidate(&mut model, network_mode).await;
+
+    // 1. Hash & verify local files (using SQLite file_hash_cache) and check adopted-torrent cache.
+    let hashed = tokio::task::spawn_blocking(move || {
+        let concurrency = detect_hash_concurrency_for_path(&model.root_path);
+        if let Err(err) = hash_and_verify_model(&mut model, store_opt.as_ref(), concurrency) {
+            warn!(model = %model.display_name, error = %err, "hashing failed");
+            return (store_opt, model, None, true);
+        }
+        let cached_adopted = if model.verification.is_corrupted() {
+            None
+        } else {
+            store_opt
+                .as_ref()
+                .and_then(|st| load_cached_adopted_torrent(&model, st))
+        };
+        (store_opt, model, cached_adopted, false)
+    })
+    .await;
+
+    let Ok((store_opt, model, mut synth, failed)) = hashed else {
+        return (None, None);
+    };
+    if failed {
+        return (store_opt, Some((model, None, None)));
+    }
+
+    // 2. If not cached yet and Pirate Face has an exact-revision listing, fetch & strictly verify
+    //    its official `.torrent` so we join the exact upstream swarm + trackers.
+    if synth.is_none()
+        && !model.verification.is_corrupted()
+        && let Some(cand) = pf_candidate
+        && let Ok(Some(remote_bytes)) = fetch_pirateface_torrent(&cand.listing, network_mode).await
+    {
+        if let Some(adopted) = adopt_verified_external_torrent(
+            &model,
+            &remote_bytes,
+            cand.listing.hybrid_infohash(),
+            &cand.file_sha256s,
+            store_opt.as_ref(),
+        ) {
+            info!(
+                model = %model.display_name,
+                infohash = %adopted.infohash.canonical_id(),
+                "adopted verified Pirate Face swarm torrent"
+            );
+            synth = Some(adopted);
+        } else {
+            debug!(
+                model = %model.display_name,
+                "Pirate Face torrent did not verify against local files; synthesizing locally"
+            );
+        }
+    }
+
+    // 3. Fall back to deterministic local torrent synthesis + optional IPFS UnixFS indexing.
+    let finalized = tokio::task::spawn_blocking(move || {
+        if synth.is_none() && !model.verification.is_corrupted() {
+            synth = synthesize_hybrid_torrent(&model, store_opt.as_ref()).ok();
+        }
+        let ipfs_ready = if ipfs_enabled && !model.verification.is_corrupted() {
+            match index_or_load_model_ipfs(&model, ipfs_profile, &indices_dir, store_opt.as_ref()) {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    warn!(model = %model.display_name, error = %err, "IPFS UnixFS indexing failed");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        (store_opt, (model, synth, ipfs_ready))
+    })
+    .await;
+
+    match finalized {
+        Ok((st, out)) => (st, Some(out)),
+        Err(_) => (None, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_single_model_index(
+    model: DetectedModel,
     db_path: PathBuf,
     cache_dir: PathBuf,
     master_key: uncentral_crypto::MasterKey,
+    network_mode: NetworkMode,
     ipfs_enabled: bool,
     ipfs_profile: IpfsChunkProfile,
     tx: mpsc::Sender<IndexUpdate>,
 ) {
     tokio::spawn(async move {
-        let res = tokio::task::spawn_blocking(move || {
-            let store_opt = master_key
-                .derive_db_key()
-                .ok()
-                .zip(master_key.derive_identity_wrap_key().ok())
-                .and_then(|(dek, wrap)| EncryptedStore::open(&db_path, dek, wrap).ok());
-            if model.infohash.is_none() {
-                let concurrency = detect_hash_concurrency_for_path(&model.root_path);
-                if let Err(err) = hash_and_verify_model(&mut model, store_opt.as_ref(), concurrency)
-                {
-                    warn!(model = %model.display_name, error = %err, "hashing failed");
-                    return (model, None, None);
-                }
-            }
-            let synth = synthesize_hybrid_torrent(&model, store_opt.as_ref()).ok();
-            let ipfs_ready = if ipfs_enabled {
-                index_or_load_model_ipfs(
-                    &model,
-                    ipfs_profile,
-                    &ipfs_indices_dir(&cache_dir),
-                    store_opt.as_ref(),
-                )
-                .ok()
-            } else {
-                None
-            };
-            (model, synth, ipfs_ready)
-        })
+        let store_opt = master_key
+            .derive_db_key()
+            .ok()
+            .zip(master_key.derive_identity_wrap_key().ok())
+            .and_then(|(dek, wrap)| EncryptedStore::open(&db_path, dek, wrap).ok());
+        let indices_dir = ipfs_indices_dir(&cache_dir);
+        let (_store, result) = resolve_model_torrent_and_ipfs(
+            model,
+            store_opt,
+            indices_dir,
+            &network_mode,
+            ipfs_enabled,
+            ipfs_profile,
+        )
         .await;
-        if let Ok((ready_model, synth, ipfs_ready)) = res {
+        if let Some((ready_model, synth, ipfs_ready)) = result {
             let _ = tx
                 .send(IndexUpdate::ModelReady(
                     Box::new(ready_model),
@@ -2379,10 +2516,6 @@ fn spawn_background_scan(
             return;
         }
 
-        // Index smallest models first so quick models start seeding within seconds instead of
-        // waiting behind multi-hundred-GB weights on spinning disks.
-        discovered.sort_by_key(|m| m.total_bytes);
-
         // Open one encrypted SQLite connection for the whole scan pass instead of reopening per
         // model, cutting file-descriptor churn and WAL checkpoint overhead on large caches.
         let mut store_opt: Option<EncryptedStore> = master_key
@@ -2391,55 +2524,35 @@ fn spawn_background_scan(
             .zip(master_key.derive_identity_wrap_key().ok())
             .and_then(|(dek, wrap)| EncryptedStore::open(&db_path, dek, wrap).ok());
 
+        // Index enabled models before paused/manual-only ones, smallest-first within each group,
+        // so active models start seeding quickly instead of waiting behind paused multi-hundred-GB
+        // weights on spinning disks.
+        discovered.sort_by_key(|m| {
+            let effective_enabled = store_opt
+                .as_ref()
+                .and_then(|st| st.get_model_seeding_override(&m.id).ok().flatten())
+                .unwrap_or(m.seeding_enabled);
+            (!effective_enabled, m.total_bytes)
+        });
+
         let indices_dir = ipfs_indices_dir(&cache_dir);
         let ipfs_enabled = config.ipfs.enabled;
         let ipfs_profile = config.ipfs.chunk_profile;
 
-        for mut m in discovered {
-            if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
-                let map = fetch_hf_official_sha256_map_for_kind(
-                    repo,
-                    rev,
-                    m.is_dataset(),
-                    &config.network_mode,
-                )
-                .await;
-                apply_official_sha256_map(&mut m, &map);
-            }
-
+        for m in discovered {
             let store_handle = store_opt.take();
-            let idx_dir_clone = indices_dir.clone();
-            let hashed = tokio::task::spawn_blocking(move || {
-                let concurrency = detect_hash_concurrency_for_path(&m.root_path);
-                if let Err(err) = hash_and_verify_model(&mut m, store_handle.as_ref(), concurrency)
-                {
-                    warn!(model = %m.display_name, error = %err, "hashing failed");
-                    return (store_handle, m, None, None);
-                }
-                let synth = synthesize_hybrid_torrent(&m, store_handle.as_ref()).ok();
-                let ipfs_ready = if ipfs_enabled {
-                    match index_or_load_model_ipfs(
-                        &m,
-                        ipfs_profile,
-                        &idx_dir_clone,
-                        store_handle.as_ref(),
-                    ) {
-                        Ok(pair) => Some(pair),
-                        Err(err) => {
-                            warn!(model = %m.display_name, error = %err, "IPFS UnixFS indexing failed");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                (store_handle, m, synth, ipfs_ready)
-            })
+            let (returned_store, result) = resolve_model_torrent_and_ipfs(
+                m,
+                store_handle,
+                indices_dir.clone(),
+                &config.network_mode,
+                ipfs_enabled,
+                ipfs_profile,
+            )
             .await;
-
-            if let Ok((returned_store, ready_model, synth, ipfs_ready)) = hashed {
-                store_opt = returned_store;
-                if tx
+            store_opt = returned_store;
+            if let Some((ready_model, synth, ipfs_ready)) = result
+                && tx
                     .send(IndexUpdate::ModelReady(
                         Box::new(ready_model),
                         synth.map(Box::new),
@@ -2447,9 +2560,8 @@ fn spawn_background_scan(
                     ))
                     .await
                     .is_err()
-                {
-                    return;
-                }
+            {
+                return;
             }
         }
 

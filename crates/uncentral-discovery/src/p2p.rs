@@ -505,6 +505,287 @@ pub async fn announce_peer_dht(
     announced
 }
 
+/// Summary returned by a BEP-15 UDP or BEP-3 HTTP tracker seeder announce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackerAnnounceResult {
+    pub interval_secs: u32,
+    pub leechers: u32,
+    pub seeders: u32,
+}
+
+const BEP15_PROTOCOL_ID: u64 = 0x417_2710_1980;
+const MAX_HTTP_TRACKER_RESP_BYTES: usize = 64 * 1024;
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        // RFC 6598 CGNAT (100.64.0.0/10)
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64))
+}
+
+fn validate_public_tracker_url(tracker_url: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(tracker_url.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "udp" && scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.host()? {
+        url::Host::Domain(d) => {
+            let lower = d.to_ascii_lowercase();
+            let is_local_domain = lower == "localhost"
+                || lower
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|tld| tld == "localhost" || tld == "local");
+            if is_local_domain {
+                return None;
+            }
+            // Non-special schemes like `udp://` return literal IP addresses as `Host::Domain`.
+            if let Ok(ip) = lower.parse::<Ipv4Addr>()
+                && !is_public_ipv4(ip)
+            {
+                return None;
+            }
+            if let Ok(ip6) = lower
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::Ipv6Addr>()
+                && (ip6.is_loopback() || ip6.is_unspecified() || ip6.is_multicast())
+            {
+                return None;
+            }
+        }
+        url::Host::Ipv4(ip) => {
+            if !is_public_ipv4(ip) {
+                return None;
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                return None;
+            }
+        }
+    }
+    Some(parsed)
+}
+
+fn encode_bep15_connect_request(tx_id: u32) -> [u8; 16] {
+    let mut pkt = [0u8; 16];
+    pkt[0..8].copy_from_slice(&BEP15_PROTOCOL_ID.to_be_bytes());
+    pkt[8..12].copy_from_slice(&0u32.to_be_bytes());
+    pkt[12..16].copy_from_slice(&tx_id.to_be_bytes());
+    pkt
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_bep15_announce_request(
+    connection_id: u64,
+    tx_id: u32,
+    wire_ih: &[u8; 20],
+    peer_id: &[u8; 20],
+    uploaded: u64,
+    listen_port: u16,
+    event: u32,
+    key: u32,
+) -> [u8; 98] {
+    let mut pkt = [0u8; 98];
+    pkt[0..8].copy_from_slice(&connection_id.to_be_bytes());
+    pkt[8..12].copy_from_slice(&1u32.to_be_bytes()); // action = announce
+    pkt[12..16].copy_from_slice(&tx_id.to_be_bytes());
+    pkt[16..36].copy_from_slice(wire_ih);
+    pkt[36..56].copy_from_slice(peer_id);
+    pkt[56..64].copy_from_slice(&0u64.to_be_bytes()); // downloaded
+    pkt[64..72].copy_from_slice(&0u64.to_be_bytes()); // left = 0 (seeder)
+    pkt[72..80].copy_from_slice(&uploaded.to_be_bytes());
+    pkt[80..84].copy_from_slice(&event.to_be_bytes()); // 2 = started, 0 = none
+    pkt[84..88].copy_from_slice(&0u32.to_be_bytes()); // ip = 0 (default)
+    pkt[88..92].copy_from_slice(&key.to_be_bytes());
+    pkt[92..96].copy_from_slice(&(-1i32).to_be_bytes()); // num_want = -1
+    pkt[96..98].copy_from_slice(&listen_port.to_be_bytes());
+    pkt
+}
+
+fn percent_encode_raw_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Announces ourselves as a seeder (`left=0`) to a public BEP-15 UDP or BEP-3 HTTP/HTTPS tracker
+/// (such as `udp://tracker.pirateface.co:6969/announce`).
+///
+/// Strictly disabled (returns `None`, opens ZERO sockets / HTTP requests) in Stealth mode, and
+/// blocks private/loopback/link-local SSRF targets both before and after DNS resolution.
+#[allow(clippy::too_many_arguments)]
+pub async fn announce_peer_tracker(
+    tracker_url: &str,
+    infohash: HybridInfoHash,
+    peer_id: &[u8; 20],
+    listen_port: u16,
+    uploaded: u64,
+    first_announce: bool,
+    network_mode: &NetworkMode,
+    timeout: Duration,
+) -> Option<TrackerAnnounceResult> {
+    if network_mode.is_stealth() || listen_port == 0 {
+        return None;
+    }
+    let wire_ih = wire_infohash_bytes(infohash)?;
+    let parsed = validate_public_tracker_url(tracker_url)?;
+
+    match parsed.scheme() {
+        "udp" => {
+            let host = parsed.host_str()?;
+            let port = parsed.port().unwrap_or(6969);
+            let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+                .await
+                .ok()?
+                .ok()?;
+            let target = addrs
+                .into_iter()
+                .find(|a| matches!(a, SocketAddr::V4(v4) if is_public_ipv4(*v4.ip())))?;
+
+            let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+            sock.connect(target).await.ok()?;
+
+            let mut rng_bytes = [0u8; 12];
+            rand::rngs::OsRng.fill_bytes(&mut rng_bytes);
+            let tx_connect = u32::from_be_bytes(rng_bytes[0..4].try_into().ok()?);
+            let tx_announce = u32::from_be_bytes(rng_bytes[4..8].try_into().ok()?);
+            let key = u32::from_be_bytes(rng_bytes[8..12].try_into().ok()?);
+
+            let connect_req = encode_bep15_connect_request(tx_connect);
+            sock.send(&connect_req).await.ok()?;
+            let mut resp = [0u8; 512];
+            let n = tokio::time::timeout(timeout, sock.recv(&mut resp))
+                .await
+                .ok()?
+                .ok()?;
+            if n < 16 {
+                return None;
+            }
+            let action = u32::from_be_bytes(resp[0..4].try_into().ok()?);
+            let rx_tx = u32::from_be_bytes(resp[4..8].try_into().ok()?);
+            if action != 0 || rx_tx != tx_connect {
+                return None;
+            }
+            let conn_id = u64::from_be_bytes(resp[8..16].try_into().ok()?);
+
+            let event = if first_announce { 2 } else { 0 };
+            let announce_req = encode_bep15_announce_request(
+                conn_id,
+                tx_announce,
+                &wire_ih,
+                peer_id,
+                uploaded,
+                listen_port,
+                event,
+                key,
+            );
+            sock.send(&announce_req).await.ok()?;
+            let n2 = tokio::time::timeout(timeout, sock.recv(&mut resp))
+                .await
+                .ok()?
+                .ok()?;
+            if n2 < 20 {
+                return None;
+            }
+            let ann_action = u32::from_be_bytes(resp[0..4].try_into().ok()?);
+            let ann_tx = u32::from_be_bytes(resp[4..8].try_into().ok()?);
+            if ann_action != 1 || ann_tx != tx_announce {
+                return None;
+            }
+            let interval_secs = u32::from_be_bytes(resp[8..12].try_into().ok()?);
+            let leechers = u32::from_be_bytes(resp[12..16].try_into().ok()?);
+            let seeders = u32::from_be_bytes(resp[16..20].try_into().ok()?);
+            Some(TrackerAnnounceResult {
+                interval_secs,
+                leechers,
+                seeders,
+            })
+        }
+        "http" | "https" => {
+            let host = parsed.host_str()?;
+            let port = parsed.port_or_known_default()?;
+            let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+                .await
+                .ok()?
+                .ok()?;
+            let has_public = addrs
+                .into_iter()
+                .any(|a| matches!(a, SocketAddr::V4(v4) if is_public_ipv4(*v4.ip())));
+            if !has_public {
+                return None;
+            }
+
+            let sep = if parsed.query().is_some() { '&' } else { '?' };
+            let mut url = format!(
+                "{tracker_url}{sep}info_hash={}&peer_id={}&port={listen_port}&uploaded={uploaded}&downloaded=0&left=0&compact=1",
+                percent_encode_raw_bytes(&wire_ih),
+                percent_encode_raw_bytes(peer_id),
+            );
+            if first_announce {
+                url.push_str("&event=started");
+            }
+            let client = reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("Uncentral/0.1")
+                .build()
+                .ok()?;
+            let resp = client.get(&url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = resp.bytes().await.ok()?;
+            if body.len() > MAX_HTTP_TRACKER_RESP_BYTES {
+                return None;
+            }
+            let decoded = BencodeValue::decode(&body).ok()?;
+            let dict = decoded.as_dict()?;
+            if dict.contains_key(b"failure reason".as_slice()) {
+                return None;
+            }
+            let interval_secs = dict
+                .get(b"interval".as_slice())
+                .and_then(BencodeValue::as_int)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(900);
+            let seeders = dict
+                .get(b"complete".as_slice())
+                .and_then(BencodeValue::as_int)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let leechers = dict
+                .get(b"incomplete".as_slice())
+                .and_then(BencodeValue::as_int)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            Some(TrackerAnnounceResult {
+                interval_secs,
+                leechers,
+                seeders,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Listens briefly on the LAN BEP-14 LSD multicast group (`239.192.152.143:6771`) for local peers
 /// advertising `infohash`. Strictly disabled (opens ZERO UDP sockets) in Stealth mode.
 pub async fn discover_peers_lsd(
@@ -1889,5 +2170,68 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn tracker_announce_enforces_stealth_ssrf_and_bep15_wire_format() {
+        let ih = HybridInfoHash::v1_only(uncentral_core::InfoHashV1::from_bytes([0xAB; 20]));
+        let peer_id = *b"-UC0010-123456789012";
+
+        // Stealth mode must fail closed with zero network activity.
+        let stealth = NetworkMode::Stealth(uncentral_core::StealthConfig::default());
+        assert!(
+            announce_peer_tracker(
+                "udp://tracker.pirateface.co:6969/announce",
+                ih,
+                &peer_id,
+                6881,
+                0,
+                true,
+                &stealth,
+                Duration::from_millis(50),
+            )
+            .await
+            .is_none()
+        );
+
+        // Private / loopback / localhost tracker URLs must be rejected before any socket opens.
+        for blocked in [
+            "udp://127.0.0.1:6969/announce",
+            "http://192.168.1.1:6969/announce",
+            "http://localhost:8080/announce",
+            "ftp://tracker.example.com/announce",
+            "udp://user:pass@tracker.pirateface.co:6969/announce",
+        ] {
+            assert!(
+                validate_public_tracker_url(blocked).is_none(),
+                "tracker URL must be rejected: {blocked}"
+            );
+        }
+        assert!(validate_public_tracker_url("udp://tracker.pirateface.co:6969/announce").is_some());
+
+        // Verify BEP-15 connect + announce packet framing.
+        let conn = encode_bep15_connect_request(0x1122_3344);
+        assert_eq!(&conn[0..8], &BEP15_PROTOCOL_ID.to_be_bytes());
+        assert_eq!(&conn[8..12], &0u32.to_be_bytes());
+        assert_eq!(&conn[12..16], &0x1122_3344u32.to_be_bytes());
+
+        let ann = encode_bep15_announce_request(
+            0xDEAD_BEEF_CAFE_BABEu64,
+            0x5566_7788,
+            &[0xAB; 20],
+            &peer_id,
+            4096,
+            6881,
+            2,
+            0x9988_7766,
+        );
+        assert_eq!(ann.len(), 98);
+        assert_eq!(&ann[8..12], &1u32.to_be_bytes());
+        assert_eq!(&ann[64..72], &0u64.to_be_bytes()); // left == 0 (seeder)
+        assert_eq!(&ann[72..80], &4096u64.to_be_bytes());
+        assert_eq!(&ann[96..98], &6881u16.to_be_bytes());
+
+        // Verify BEP-3 raw percent encoding for binary infohash bytes.
+        assert_eq!(percent_encode_raw_bytes(&[0x00, b'A', 0xFF]), "%00A%FF");
     }
 }

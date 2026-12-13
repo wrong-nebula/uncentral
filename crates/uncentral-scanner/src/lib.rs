@@ -351,6 +351,11 @@ fn collect_snapshot_files(snap_dir: &Path, repo_dir: &Path) -> Vec<ModelFile> {
     let Ok(canon_repo) = fs::canonicalize(repo_dir) else {
         return files;
     };
+    // huggingface_hub v1.32+ deduplicates LFS blobs into a shared `<hub_dir>/blobs/<xx>/<hash>`
+    // store, with `models--org--repo/blobs/<lfs_sha256>` symlinking to `../../blobs/<xx>/<hash>`.
+    let canon_hub_blobs = repo_dir
+        .parent()
+        .and_then(|hub| fs::canonicalize(hub.join("blobs")).ok());
     for entry in WalkDir::new(snap_dir)
         .follow_links(false)
         .into_iter()
@@ -368,13 +373,17 @@ fn collect_snapshot_files(snap_dir: &Path, repo_dir: &Path) -> Vec<ModelFile> {
             continue;
         }
 
-        // Resolve symlink target to inspect HF blob name (official LFS SHA-256),
-        // strictly confining resolved targets inside `repo_dir` (`models--org--repo/`) so a
-        // malicious snapshot symlink can NEVER exfiltrate external host files into P2P swarms.
+        // Resolve symlink target strictly inside `repo_dir` (`models--org--repo/`) or the shared
+        // HF `<hub_dir>/blobs/` store so a malicious snapshot symlink can NEVER exfiltrate
+        // external host files into P2P swarms.
         let Ok(resolved) = fs::canonicalize(path) else {
             continue;
         };
-        if !resolved.starts_with(&canon_repo) {
+        let in_repo = resolved.starts_with(&canon_repo);
+        let in_shared_blobs = canon_hub_blobs
+            .as_ref()
+            .is_some_and(|b| resolved.starts_with(b));
+        if !in_repo && !in_shared_blobs {
             continue;
         }
         let Ok(meta) = fs::metadata(&resolved) else {
@@ -384,11 +393,26 @@ fn collect_snapshot_files(snap_dir: &Path, repo_dir: &Path) -> Vec<ModelFile> {
             continue;
         }
 
-        let official_sha256 = resolved
-            .file_name()
-            .and_then(|n| n.to_str())
+        // Prefer the first symlink hop's filename (`models--org--repo/blobs/<lfs_sha256>`) over
+        // the final deduplicated shared blob filename, because `huggingface_hub` v1.32+ keys
+        // `<hub_dir>/blobs/<xx>/<hash>` by Xet/dedup hash rather than the LFS SHA-256.
+        let first_hop_sha256 = fs::read_link(path)
+            .ok()
+            .and_then(|t| t.file_name().map(std::ffi::OsStr::to_os_string))
+            .and_then(|n| n.into_string().ok())
             .filter(|n| is_sha256_hex(n))
-            .map(str::to_ascii_lowercase);
+            .map(|n| n.to_ascii_lowercase());
+        let official_sha256 = first_hop_sha256.or_else(|| {
+            if in_repo {
+                resolved
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| is_sha256_hex(n))
+                    .map(str::to_ascii_lowercase)
+            } else {
+                None
+            }
+        });
 
         let mtime_ns = meta
             .modified()
@@ -839,7 +863,11 @@ fn has_weight_files(files: &[ModelFile]) -> bool {
                     || ext.eq_ignore_ascii_case("bin")
                     || ext.eq_ignore_ascii_case("npz")
                     || ext.eq_ignore_ascii_case("pt")
+                    || ext.eq_ignore_ascii_case("pth")
+                    || ext.eq_ignore_ascii_case("ckpt")
                     || ext.eq_ignore_ascii_case("onnx")
+                    || ext.eq_ignore_ascii_case("fitq")
+                    || ext.eq_ignore_ascii_case("ninfer")
             })
     })
 }
@@ -1086,5 +1114,97 @@ mod tests {
             .expect("scripted dataset detected");
         assert!(scripted.verification.is_corrupted());
         assert!(!scripted.seeding_enabled);
+    }
+
+    #[test]
+    fn scans_hf_models_with_fitq_and_ninfer_weights() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path();
+
+        for (dir_name, file_name, expected_repo) in [
+            (
+                "models--cambash23--Inkling-FITQ",
+                "drafter.fitq",
+                "cambash23/Inkling-FITQ",
+            ),
+            (
+                "models--WarlaxZ--Ternary-NInfer",
+                "model.ninfer",
+                "WarlaxZ/Ternary-NInfer",
+            ),
+        ] {
+            let snap = hub.join(dir_name).join("snapshots").join("rev123456");
+            fs::create_dir_all(&snap).unwrap();
+            fs::write(
+                snap.join("README.md"),
+                "---\nlicense: apache-2.0\n---\n# Quantized Model\n",
+            )
+            .unwrap();
+            fs::write(snap.join(file_name), b"quantized-weights").unwrap();
+
+            let detected = scan_huggingface_hub(hub);
+            assert!(
+                detected
+                    .iter()
+                    .any(|m| m.hf_repo_id.as_deref() == Some(expected_repo) && m.seeding_enabled),
+                "expected {expected_repo} ({file_name}) to be detected and auto-enabled"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scans_hf_shared_hub_blobs_and_preserves_lfs_sha256() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path();
+        let shared_dir = hub.join("blobs").join("9c");
+        let repo = hub.join("models--org--SharedBlobModel");
+        let repo_blobs = repo.join("blobs");
+        let snap = repo.join("snapshots").join("rev999");
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::create_dir_all(&repo_blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        let lfs_sha = "a".repeat(64);
+        let xet_hash = "9c".to_owned() + &"b".repeat(62);
+        fs::write(shared_dir.join(&xet_hash), b"shared-blob-weights").unwrap();
+        fs::write(
+            snap.join("README.md"),
+            "---\nlicense: apache-2.0\n---\n# Shared Blob Model\n",
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(
+            PathBuf::from("../../blobs/9c").join(&xet_hash),
+            repo_blobs.join(&lfs_sha),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            PathBuf::from("../../blobs").join(&lfs_sha),
+            snap.join("model.safetensors"),
+        )
+        .unwrap();
+
+        // Also ensure an external symlink outside hub/blobs is still rejected.
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::write(outside.path(), b"secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), snap.join("escape.safetensors")).unwrap();
+
+        let detected = scan_huggingface_hub(hub);
+        assert_eq!(detected.len(), 1);
+        let m = &detected[0];
+        assert_eq!(m.hf_repo_id.as_deref(), Some("org/SharedBlobModel"));
+        let weights = m
+            .files
+            .iter()
+            .find(|f| f.relative_path == "model.safetensors")
+            .expect("shared blob weight detected");
+        assert_eq!(weights.official_sha256.as_deref(), Some(lfs_sha.as_str()));
+        assert!(
+            !m.files
+                .iter()
+                .any(|f| f.relative_path == "escape.safetensors"),
+            "external symlinks outside repo and hub/blobs must remain blocked"
+        );
     }
 }
