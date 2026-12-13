@@ -1201,7 +1201,9 @@ mod tests {
             .expect("shared blob weight detected");
         assert_eq!(weights.official_sha256.as_deref(), Some(lfs_sha.as_str()));
         assert!(
-            !m.files.iter().any(|f| f.relative_path == "escape.safetensors"),
+            !m.files
+                .iter()
+                .any(|f| f.relative_path == "escape.safetensors"),
             "external symlinks outside repo and hub/blobs must remain blocked"
         );
     }

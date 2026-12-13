@@ -751,7 +751,10 @@ pub fn extract_tracker_urls(torrent_bytes: &[u8]) -> Vec<String> {
             }
         }
     };
-    if let Some(announce) = dict.get(b"announce".as_slice()).and_then(BencodeValue::as_bytes) {
+    if let Some(announce) = dict
+        .get(b"announce".as_slice())
+        .and_then(BencodeValue::as_bytes)
+    {
         push_unique(announce);
     }
     if let Some(tiers) = dict
@@ -818,10 +821,7 @@ pub fn adopt_verified_external_torrent<S: std::hash::BuildHasher>(
     store: Option<&EncryptedStore>,
 ) -> Option<SynthesizedTorrent> {
     let root = BencodeValue::decode(remote_torrent_bytes).ok()?;
-    let info = root
-        .as_dict()?
-        .get(b"info".as_slice())?
-        .as_dict()?;
+    let info = root.as_dict()?.get(b"info".as_slice())?.as_dict()?;
     let piece_length_i64 = info
         .get(b"piece length".as_slice())?
         .as_int()
@@ -854,16 +854,17 @@ pub fn adopt_verified_external_torrent<S: std::hash::BuildHasher>(
     let mut torrent_files: Vec<(String, u64)> = Vec::new();
     let mut total_wire_len: u64 = 0;
 
-    if let Some(files_list) = info.get(b"files".as_slice()).and_then(BencodeValue::as_list) {
+    if let Some(files_list) = info
+        .get(b"files".as_slice())
+        .and_then(BencodeValue::as_list)
+    {
         for item in files_list {
             let fdict = item.as_dict()?;
             let len = fdict
                 .get(b"length".as_slice())?
                 .as_int()
                 .filter(|&n| n >= 0)? as u64;
-            let path_elems = fdict
-                .get(b"path".as_slice())?
-                .as_list()?;
+            let path_elems = fdict.get(b"path".as_slice())?.as_list()?;
             if path_elems.is_empty() {
                 return None;
             }
@@ -886,28 +887,33 @@ pub fn adopt_verified_external_torrent<S: std::hash::BuildHasher>(
                 torrent_files.push((rel, len));
             }
         }
-    } else if let Some(len) = info
-        .get(b"length".as_slice())
-        .and_then(BencodeValue::as_int)
-        .filter(|&n| n >= 0)
-    {
+    } else {
+        let len = info
+            .get(b"length".as_slice())
+            .and_then(BencodeValue::as_int)
+            .filter(|&n| n >= 0)?;
         let name = std::str::from_utf8(info.get(b"name".as_slice())?.as_bytes()?).ok()?;
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\')
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
         {
             return None;
         }
         let len = len as u64;
         total_wire_len = len;
         torrent_files.push((name.to_owned(), len));
-    } else {
-        return None;
     }
 
     if torrent_files.is_empty() {
         return None;
     }
 
-    if let Some(pieces) = info.get(b"pieces".as_slice()).and_then(BencodeValue::as_bytes) {
+    if let Some(pieces) = info
+        .get(b"pieces".as_slice())
+        .and_then(BencodeValue::as_bytes)
+    {
         let expected_pieces = total_wire_len.div_ceil(piece_length);
         if pieces.len() as u64 != expected_pieces.checked_mul(20)? {
             return None;
